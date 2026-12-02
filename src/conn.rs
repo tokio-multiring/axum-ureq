@@ -1,14 +1,14 @@
-//! One client connection: buffered input and output over a socket driven by
-//! a [`MultiRing`].
+//! One client connection: buffered input and output over a [`Transport`].
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 use std::time::Duration;
 
+use crate::transport::{IoBuf, Segment, Transport};
 use bytes::Bytes;
-use tokio_multiring::{FixedBuf, MultiRing, Reclaim, Release, Segment};
 
 /// How long a connection being closed is kept open for the client to finish
 /// sending.
@@ -27,34 +27,41 @@ pub(crate) enum Filled {
     Full,
 }
 
-pub(crate) struct Conn {
-    multiring: MultiRing,
-    fd: Arc<OwnedFd>,
+pub(crate) struct Conn<T: Transport> {
+    transport: T,
+    stream: Arc<T::Stream>,
     /// Bytes received. Those before `consumed` have been dealt with.
-    input: Option<FixedBuf>,
+    input: Option<T::Buf>,
     consumed: usize,
-    output: Option<FixedBuf>,
+    output: Option<T::Buf>,
     /// Whether downloads on this connection are sent without copying.
     zero_copy: bool,
     /// Unacknowledged zero-copy `Bytes` sends on this connection, bounded to
     /// [`MAX_INFLIGHT_ZC`] to keep pinned memory per connection small.
-    in_flight_zc: VecDeque<Release>,
+    in_flight_zc: VecDeque<T::Release>,
     /// A cancelled send may have written an unknown prefix. Never append to or
     /// reuse that HTTP byte stream, even if a producer catches cancellation.
     write_interrupted: bool,
+}
+
+/// Whether a zero-copy send has already let go of its bytes.
+fn is_released<R: Future + Unpin>(release: &mut R) -> bool {
+    Pin::new(release)
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
 }
 
 fn lost() -> io::Error {
     io::Error::other("an earlier operation on the connection was cut short")
 }
 
-impl Conn {
+impl<T: Transport> Conn<T> {
     /// Separates the input buffer from the output buffer. Both halves own a
     /// reference to the same socket, so reads and writes can progress together.
-    pub(crate) fn split(mut self) -> (Conn, Conn) {
+    pub(crate) fn split(mut self) -> (Conn<T>, Conn<T>) {
         let writer = Conn {
-            multiring: self.multiring.clone(),
-            fd: self.fd.clone(),
+            transport: self.transport.clone(),
+            stream: self.stream.clone(),
             input: None,
             consumed: 0,
             output: self.output.take(),
@@ -65,35 +72,35 @@ impl Conn {
         (self, writer)
     }
 
-    pub(crate) fn reunite(&mut self, mut reader: Conn) {
-        assert!(Arc::ptr_eq(&self.fd, &reader.fd));
+    pub(crate) fn reunite(&mut self, mut reader: Conn<T>) {
+        assert!(Arc::ptr_eq(&self.stream, &reader.stream));
         assert!(self.input.is_none() && reader.output.is_none());
         self.input = reader.input.take();
         self.consumed = reader.consumed;
     }
 
-    pub(crate) fn transport(&self) -> (MultiRing, Arc<OwnedFd>) {
-        (self.multiring.clone(), self.fd.clone())
+    pub(crate) fn transport(&self) -> (T, Arc<T::Stream>) {
+        (self.transport.clone(), self.stream.clone())
     }
 
     /// Stops both directions, including a request body retained by another task.
     pub(crate) async fn abort(&self) {
         let _ = self
-            .multiring
-            .shutdown(self.fd.clone(), std::net::Shutdown::Both)
+            .transport
+            .shutdown(&self.stream, std::net::Shutdown::Both)
             .await;
     }
 
     pub(crate) fn new(
-        multiring: MultiRing,
-        fd: OwnedFd,
-        input: FixedBuf,
-        output: FixedBuf,
+        transport: T,
+        stream: T::Stream,
+        input: T::Buf,
+        output: T::Buf,
         zero_copy: bool,
-    ) -> Conn {
+    ) -> Conn<T> {
         Conn {
-            multiring,
-            fd: Arc::new(fd),
+            transport,
+            stream: Arc::new(stream),
             input: Some(input),
             consumed: 0,
             output: Some(output),
@@ -133,10 +140,7 @@ impl Conn {
             self.input = Some(input);
             return Ok(Filled::Full);
         }
-        let (received, input) = self
-            .multiring
-            .recv(self.fd.clone(), input, usize::MAX)
-            .await;
+        let (received, input) = self.transport.recv(&self.stream, input).await;
         self.input = Some(input);
         Ok(match received? {
             0 => Filled::Closed,
@@ -148,12 +152,12 @@ impl Conn {
     /// which must be empty.
     pub(crate) async fn recv_vectored(
         &mut self,
-        bufs: Vec<FixedBuf>,
+        bufs: Vec<T::Buf>,
         segments: &[Segment],
-    ) -> (io::Result<usize>, Vec<FixedBuf>) {
+    ) -> (io::Result<usize>, Vec<T::Buf>) {
         assert!(self.pending().is_empty());
-        self.multiring
-            .recv_vectored(self.fd.clone(), bufs, segments)
+        self.transport
+            .recv_vectored(&self.stream, bufs, segments)
             .await
     }
 
@@ -166,7 +170,7 @@ impl Conn {
     }
 
     /// The output buffer, for appending to.
-    pub(crate) fn output(&mut self) -> io::Result<&mut FixedBuf> {
+    pub(crate) fn output(&mut self) -> io::Result<&mut T::Buf> {
         self.check_output()?;
         self.output.as_mut().ok_or_else(lost)
     }
@@ -191,13 +195,13 @@ impl Conn {
     }
 
     /// Sends the contents of `buf` from `start` on.
-    pub(crate) async fn send(&mut self, buf: FixedBuf, start: usize) -> (io::Result<()>, FixedBuf) {
+    pub(crate) async fn send(&mut self, buf: T::Buf, start: usize) -> (io::Result<()>, T::Buf) {
         if let Err(error) = self.check_output() {
             return (Err(error), buf);
         }
         let expected = buf.len() - start;
         self.write_interrupted = true;
-        let (sent, buf) = self.multiring.send(self.fd.clone(), buf, start).await;
+        let (sent, buf) = self.transport.send(&self.stream, buf, start).await;
         let result = match sent {
             Ok(sent) if sent == expected => Ok(()),
             Ok(_) => Err(io::ErrorKind::WriteZero.into()),
@@ -209,12 +213,12 @@ impl Conn {
 
     /// Sends `segments` of `bufs`. If the output buffer still holds unflushed
     /// response headers, prepends them into the same vectored send so headers
-    /// and body go out in one io_uring operation.
+    /// and body go out in one operation.
     pub(crate) async fn send_vectored(
         &mut self,
-        mut bufs: Vec<FixedBuf>,
+        mut bufs: Vec<T::Buf>,
         segments: &[Segment],
-    ) -> (io::Result<()>, Vec<FixedBuf>) {
+    ) -> (io::Result<()>, Vec<T::Buf>) {
         if let Err(error) = self.check_output() {
             return (Err(error), bufs);
         }
@@ -235,8 +239,8 @@ impl Conn {
             combined.extend_from_slice(segments);
             let expected: usize = combined.iter().map(|s| s.len).sum();
             let (sent, mut bufs) = self
-                .multiring
-                .send_vectored(self.fd.clone(), bufs, &combined)
+                .transport
+                .send_vectored(&self.stream, bufs, &combined)
                 .await;
             let mut head = bufs.pop().expect("head buffer was pushed above");
             head.clear();
@@ -252,8 +256,8 @@ impl Conn {
 
         let expected: usize = segments.iter().map(|segment| segment.len).sum();
         let (sent, bufs) = self
-            .multiring
-            .send_vectored(self.fd.clone(), bufs, segments)
+            .transport
+            .send_vectored(&self.stream, bufs, segments)
             .await;
         let result = match sent {
             Ok(sent) if sent == expected => Ok(()),
@@ -268,16 +272,16 @@ impl Conn {
     /// output buffer must be flushed first.
     pub(crate) async fn send_zero_copy(
         &mut self,
-        bufs: Vec<FixedBuf>,
+        bufs: Vec<T::Buf>,
         segments: &[Segment],
-    ) -> (io::Result<()>, Reclaim) {
+    ) -> (io::Result<()>, T::Reclaim) {
         debug_assert!(!self.has_output());
         debug_assert!(!self.write_interrupted);
         self.write_interrupted = true;
         let expected: usize = segments.iter().map(|segment| segment.len).sum();
         let (sent, reclaim) = self
-            .multiring
-            .send_zc_vectored(self.fd.clone(), bufs, segments)
+            .transport
+            .send_zc_vectored(&self.stream, bufs, segments)
             .await;
         let result = match sent {
             Ok(sent) if sent == expected => Ok(()),
@@ -288,14 +292,13 @@ impl Conn {
         (result, reclaim)
     }
 
-    /// Sends `buf` directly via io_uring without copying into the per-connection
-    /// output buffer. The output buffer must be flushed first.
+    /// Sends `buf` directly, without copying it into the output buffer. The output buffer must be flushed first.
     pub(crate) async fn send_bytes(&mut self, buf: Bytes) -> io::Result<()> {
         debug_assert!(!self.has_output());
         self.check_output()?;
         self.write_interrupted = true;
         let expected = buf.len();
-        let result = match self.multiring.send_bytes(self.fd.clone(), buf).await {
+        let result = match self.transport.send_bytes(&self.stream, buf).await {
             Ok(sent) if sent == expected => Ok(()),
             Ok(_) => Err(io::ErrorKind::WriteZero.into()),
             Err(error) => Err(error),
@@ -304,19 +307,14 @@ impl Conn {
         result
     }
 
-    /// Sends `buf` via `IORING_OP_SEND_ZC`, bounding unacknowledged chunks in
+    /// Sends `buf` without copying, bounding unacknowledged chunks in
     /// flight on this connection to [`MAX_INFLIGHT_ZC`]. The output buffer must
     /// be flushed first.
     pub(crate) async fn send_bytes_zc(&mut self, buf: Bytes) -> io::Result<()> {
         debug_assert!(!self.has_output());
         self.check_output()?;
         self.write_interrupted = true;
-        while self
-            .in_flight_zc
-            .front_mut()
-            .and_then(Release::try_take)
-            .is_some()
-        {
+        while self.in_flight_zc.front_mut().is_some_and(is_released) {
             self.in_flight_zc.pop_front();
         }
         if self.in_flight_zc.len() >= MAX_INFLIGHT_ZC
@@ -325,7 +323,7 @@ impl Conn {
             oldest.await;
         }
         let expected = buf.len();
-        let (sent, release) = self.multiring.send_bytes_zc(self.fd.clone(), buf).await;
+        let (sent, release) = self.transport.send_bytes_zc(&self.stream, buf).await;
         self.in_flight_zc.push_back(release);
         let result = match sent {
             Ok(sent) if sent == expected => Ok(()),
@@ -339,26 +337,23 @@ impl Conn {
     /// Announces response EOF while leaving a retained request consumer able
     /// to read. This must precede waiting for that consumer on closing responses.
     pub(crate) async fn finish_output(&self) -> io::Result<()> {
-        self.multiring
-            .shutdown(self.fd.clone(), std::net::Shutdown::Write)
+        self.transport
+            .shutdown(&self.stream, std::net::Shutdown::Write)
             .await
     }
 
     /// Closes the connection cleanly so the client can read the last response.
     pub(crate) async fn close(mut self) {
         let announced = self
-            .multiring
-            .shutdown(self.fd.clone(), std::net::Shutdown::Write);
+            .transport
+            .shutdown(&self.stream, std::net::Shutdown::Write);
         if announced.await.is_err() {
             return;
         }
         let drain = async {
             while let Some(mut input) = self.input.take() {
                 input.clear();
-                let (received, input) = self
-                    .multiring
-                    .recv(self.fd.clone(), input, usize::MAX)
-                    .await;
+                let (received, input) = self.transport.recv(&self.stream, input).await;
                 if !matches!(received, Ok(1..)) {
                     break;
                 }

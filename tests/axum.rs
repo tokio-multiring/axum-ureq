@@ -13,11 +13,18 @@ use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
+use axum_ureq::multiring::MultiRingTransport;
+use axum_ureq::{BodySink, Config, DirectResponse, DirectWrite, Segment, Server, ZeroCopy};
 use bytes::Bytes;
 use futures_util::stream;
-use axum_ureq::{BodySink, Config, DirectBody, DirectResponse, DirectWrite, Server, ZeroCopy};
 use tokio::runtime::{Builder, Runtime};
-use tokio_multiring::{BufferPool, MultiRing, Segment};
+use tokio_multiring::{BufferPool, MultiRing};
+
+type DirectBody = axum_ureq::DirectBody<MultiRingTransport>;
+
+fn transport(multiring: MultiRing) -> MultiRingTransport {
+    MultiRingTransport::new(multiring, true)
+}
 
 struct Harness {
     addr: SocketAddr,
@@ -49,12 +56,11 @@ impl Harness {
         let rt = builder.build().unwrap();
         rt.block_on(async {
             let server = Server::new(
-                multiring,
+                transport(multiring),
                 Config {
                     connections,
                     head_buffer: 4096,
                     zero_copy,
-                    worker_local_connections: true,
                     idle_timeout: None,
                 },
             )
@@ -299,10 +305,10 @@ fn direct_body_and_direct_response_with_middleware() {
         use_zc: bool,
     }
 
-    impl DirectWrite for PoolWriter {
+    impl DirectWrite<MultiRingTransport> for PoolWriter {
         fn write_to<'a>(
             self: Box<Self>,
-            sink: &'a mut BodySink<'a>,
+            sink: &'a mut BodySink<'a, MultiRingTransport>,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
             Box::pin(async move {
                 let mut buf = self.pool.acquire().await;
@@ -518,12 +524,11 @@ fn idle_timeout_closes_quiet_connection() {
     rt.block_on(async {
         let router = Router::new().route("/ping", get(|| async { "pong" }));
         let server = Server::new(
-            multiring,
+            transport(multiring),
             Config {
                 connections: 8,
                 head_buffer: 4096,
                 zero_copy: ZeroCopy::Never,
-                worker_local_connections: true,
                 idle_timeout: Some(Duration::from_millis(120)),
             },
         )
@@ -693,10 +698,10 @@ fn streaming_request_body_can_be_returned_as_response() {
 
 struct TextWriter(&'static [u8]);
 
-impl DirectWrite for TextWriter {
+impl DirectWrite<MultiRingTransport> for TextWriter {
     fn write_to<'a>(
         self: Box<Self>,
-        sink: &'a mut BodySink<'a>,
+        sink: &'a mut BodySink<'a, MultiRingTransport>,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
         Box::pin(async move { sink.write_bytes(self.0).await })
     }
@@ -901,10 +906,10 @@ async fn direct_response_fallback_is_bounded_and_cancelled_on_drop() {
             self.dropped.store(true, Ordering::SeqCst);
         }
     }
-    impl DirectWrite for Writer {
+    impl DirectWrite<MultiRingTransport> for Writer {
         fn write_to<'a>(
             self: Box<Self>,
-            sink: &'a mut BodySink<'a>,
+            sink: &'a mut BodySink<'a, MultiRingTransport>,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
             Box::pin(async move {
                 assert!(!sink.zero_copy());
@@ -1142,10 +1147,10 @@ fn caught_direct_send_cancellation_closes_without_serving_pipeline() {
         pool: BufferPool,
         zc: bool,
     }
-    impl DirectWrite for CancelWriter {
+    impl DirectWrite<MultiRingTransport> for CancelWriter {
         fn write_to<'a>(
             self: Box<Self>,
-            sink: &'a mut BodySink<'a>,
+            sink: &'a mut BodySink<'a, MultiRingTransport>,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
             Box::pin(async move {
                 sink.flush().await?;
@@ -1430,7 +1435,7 @@ fn nonblocking_listener_is_accepted_cleanly() {
     let rt = builder.build().unwrap();
     rt.block_on(async {
         let router = Router::new().route("/ping", get(|| async { "pong" }));
-        let server = Server::new(multiring, Config::default()).unwrap();
+        let server = Server::new(transport(multiring), Config::default()).unwrap();
         server.listen(listener, router).unwrap();
     });
 
@@ -1443,7 +1448,7 @@ fn nonblocking_listener_is_accepted_cleanly() {
     assert_eq!(body, b"pong");
 }
 
-/// `MultiRingDirectBody::recv_vectored` validates framing preconditions before
+/// `DirectReader::recv_vectored` validates framing preconditions before
 /// issuing a socket receive, so an oversized or chunked read returns
 /// `InvalidInput` without corrupting the connection or panicking.
 #[test]
@@ -1470,7 +1475,7 @@ fn direct_body_recv_vectored_validates_preconditions() {
                 let (res, mut bufs) = direct
                     .recv_vectored(
                         vec![buf],
-                        &[tokio_multiring::Segment {
+                        &[Segment {
                             buf: 0,
                             start: 0,
                             len: rem + 1,
@@ -1487,7 +1492,7 @@ fn direct_body_recv_vectored_validates_preconditions() {
                     let (res, returned) = direct
                         .recv_vectored(
                             bufs,
-                            &[tokio_multiring::Segment {
+                            &[Segment {
                                 buf: 0,
                                 start: 0,
                                 len: rem,

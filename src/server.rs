@@ -1,11 +1,10 @@
 //! HTTP/1.1 connection driver for `axum::Router` / `tower_service::Service`
-//! on top of `tokio-multiring` and `ureq-proto`.
+//! on top of a [`Transport`] and `ureq-proto`.
 
 use std::convert::Infallible;
 use std::future::poll_fn;
 use std::io;
-use std::net::{TcpListener, TcpStream};
-use std::os::fd::OwnedFd;
+use std::net::TcpListener;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -16,30 +15,29 @@ use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body::Body as HttpBody;
 use http_body_util::BodyExt;
 use tokio::sync::Semaphore;
-use tokio_multiring::{BufferPool, MultiRing};
 use tower_service::Service;
 use ureq_proto::server::state::ProvideResponse;
 use ureq_proto::server::{Reply, RequestBody, SendResponseResult};
 
 use crate::conn::{Conn, Filled};
-use crate::incoming::{ActiveConn, BodyError, ConnSlot, MultiRingIncoming, read_body_into};
+use crate::incoming::{ActiveConn, BodyError, ConnSlot, Incoming, read_body_into};
 use crate::outgoing::{BodySink, DirectResponseBody};
+use crate::transport::{IoBuf, Transport};
 
 /// The most bytes of an unread request body that are drained and discarded so
 /// a keep-alive connection can be reused. Past this, the connection closes.
 const DISCARD_LIMIT: usize = 64 * 1024;
 
-/// Minimum payload size for `IORING_OP_SEND_ZC` on standard `axum::body::Body`
+/// Minimum payload size for zero-copy sends of standard `axum::body::Body`
 /// `Bytes` frames. Below this, copying in the kernel is cheaper than page
 /// pinning and the extra completion notification.
 const SEND_BYTES_ZC_THRESHOLD: usize = 64 * 1024;
 
-/// Maximum slice size per `IORING_OP_SEND_ZC` submission on standard `Bytes`
-/// frames, capping pinned unacknowledged memory per connection.
+/// Maximum slice size per zero-copy send of standard `Bytes` frames, capping
+/// pinned unacknowledged memory per connection.
 const SEND_BYTES_ZC_CHUNK: usize = 1 << 20;
 
-/// Maximum slice size per copying `IORING_OP_SEND` submission (stays well
-/// within io_uring's 32-bit length field).
+/// Maximum slice size per copying send (well within a 32-bit length).
 const SEND_BYTES_MAX_CHUNK: usize = 1 << 30;
 
 const BAD_REQUEST: &[u8] =
@@ -49,7 +47,7 @@ const HEAD_TOO_LARGE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\n
 const INTERNAL_ERROR: &[u8] =
     b"HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
 
-/// Which clients get zero-copy sends on [`BodySink::send_zero_copy`].
+/// Which clients get zero-copy sends, on transports that have them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZeroCopy {
     Never,
@@ -65,13 +63,10 @@ pub struct Config {
     /// Maximum concurrent connections served at a time.
     pub connections: usize,
     /// Size of each per-connection head buffer (input + output), in bytes.
-    /// Must be a multiple of 4096.
+    /// The transport may require a multiple of its page size.
     pub head_buffer: usize,
     /// Which clients enable zero-copy sends.
     pub zero_copy: ZeroCopy,
-    /// Whether accepted connection tasks are spawned worker-local (pinned to
-    /// the accepting worker's io_uring ring) or regular work-stealing tasks.
-    pub worker_local_connections: bool,
     /// Optional timeout while waiting for the next request head on a keep-alive
     /// or newly accepted connection.
     pub idle_timeout: Option<Duration>,
@@ -83,56 +78,60 @@ impl Default for Config {
             connections: 1024,
             head_buffer: 16 * 1024,
             zero_copy: ZeroCopy::Remote,
-            worker_local_connections: true,
             idle_timeout: None,
         }
     }
 }
 
-struct Shared {
-    multiring: MultiRing,
-    heads: BufferPool,
+struct Shared<T: Transport> {
+    transport: T,
+    heads: T::HeadPool,
     slots: Arc<Semaphore>,
     zero_copy: ZeroCopy,
-    worker_local_connections: bool,
     idle_timeout: Option<Duration>,
 }
 
-/// Serves an Axum `Router` (or any compatible `tower_service::Service`) over a
-/// [`MultiRing`].
-#[derive(Clone)]
-pub struct Server {
-    shared: Arc<Shared>,
+/// Serves an Axum `Router` (or any compatible `tower_service::Service`) over
+/// a [`Transport`].
+pub struct Server<T: Transport> {
+    shared: Arc<Shared<T>>,
 }
 
-impl Server {
-    /// Creates a new server backed by `multiring`.
-    pub fn new(multiring: MultiRing, config: Config) -> io::Result<Self> {
+impl<T: Transport> Clone for Server<T> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<T: Transport> Server<T> {
+    /// Creates a new server on `transport`.
+    pub fn new(transport: T, config: Config) -> io::Result<Self> {
         let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
         if config.connections == 0 {
             return Err(invalid("a server needs room for at least one connection"));
         }
-        let heads = BufferPool::new(config.head_buffer, 2 * config.connections)?;
+        let heads = transport.head_pool(config.head_buffer, 2 * config.connections)?;
         Ok(Self {
             shared: Arc::new(Shared {
-                multiring,
+                transport,
                 heads,
                 slots: Arc::new(Semaphore::new(config.connections)),
                 zero_copy: config.zero_copy,
-                worker_local_connections: config.worker_local_connections,
                 idle_timeout: config.idle_timeout,
             }),
         })
     }
 
-    /// Starts accepting connections from `listener` on every worker of the
-    /// current multi-threaded runtime, driving `service` for every request.
-    ///
-    /// Puts `listener` into blocking mode as `io_uring` accept requires.
+    /// Starts accepting connections from `listener`, driving `service` for
+    /// every request. Where the accept loops and connections run is up to the
+    /// transport.
     ///
     /// # Panics
     ///
-    /// Panics if called outside a multi-threaded Tokio runtime.
+    /// Panics if called outside a Tokio runtime, or one the transport does
+    /// not support.
     pub fn listen<S>(&self, listener: TcpListener, service: S) -> io::Result<()>
     where
         S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>
@@ -141,23 +140,18 @@ impl Server {
             + 'static,
         S::Future: Send,
     {
-        listener.set_nonblocking(false)?;
-        let listener = Arc::new(OwnedFd::from(listener));
+        let listener = Arc::new(self.shared.transport.listener(listener)?);
         let shared = self.shared.clone();
-        tokio::task::run_on_each_worker(|_| {
-            let shared = shared.clone();
-            let listener = listener.clone();
-            let service = service.clone();
-            move || {
-                tokio::task::spawn_worker_local(accept_loop(shared, listener, service));
-            }
-        });
+        self.shared
+            .transport
+            .spawn_acceptors(|| accept_loop(shared.clone(), listener.clone(), service.clone()));
         Ok(())
     }
 }
 
-async fn accept_loop<S>(shared: Arc<Shared>, listener: Arc<OwnedFd>, service: S)
+async fn accept_loop<T, S>(shared: Arc<Shared<T>>, listener: Arc<T::Listener>, service: S)
 where
+    T: Transport,
     S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>
         + Clone
         + Send
@@ -171,8 +165,8 @@ where
             .acquire_owned()
             .await
             .expect("connection semaphore is never closed");
-        let socket = match shared.multiring.accept(listener.clone()).await {
-            Ok(socket) => socket,
+        let (socket, peer) = match shared.transport.accept(&listener).await {
+            Ok(accepted) => accepted,
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                 return log::error!("cannot accept on listener: {error}");
             }
@@ -184,44 +178,25 @@ where
             }
         };
 
-        let socket = TcpStream::from(socket);
-        if let Err(error) = socket.set_nodelay(true) {
-            log::debug!("could not disable Nagle's algorithm: {error}");
-        }
-        let zero_copy = match shared.zero_copy {
-            ZeroCopy::Never => false,
-            ZeroCopy::Always => true,
-            ZeroCopy::Remote => socket
-                .peer_addr()
-                .is_ok_and(|peer| !peer.ip().to_canonical().is_loopback()),
-        };
+        let zero_copy = T::ZERO_COPY
+            && match shared.zero_copy {
+                ZeroCopy::Never => false,
+                ZeroCopy::Always => true,
+                ZeroCopy::Remote => !peer.ip().to_canonical().is_loopback(),
+            };
 
         // Cancellation completes asynchronously: a closed connection's receive
         // may still own a head buffer after its connection permit is returned.
         // Acquire both atomically and apply bounded backpressure until reclaimed.
-        let mut heads = shared.heads.acquire_many(2).await;
-        let output = heads.pop().expect("acquired two buffers");
-        let input = heads.pop().expect("acquired two buffers");
-        let conn = Conn::new(
-            shared.multiring.clone(),
-            socket.into(),
-            input,
-            output,
-            zero_copy,
-        );
+        let (input, output) = shared.transport.acquire_head_buffers(&shared.heads).await;
+        let conn = Conn::new(shared.transport.clone(), socket, input, output, zero_copy);
         let svc = service.clone();
         let idle_timeout = shared.idle_timeout;
         let fut = async move {
             serve_connection(conn, svc, idle_timeout).await;
             drop(slot);
         };
-        if shared.worker_local_connections {
-            tokio::task::run_on_any_worker(move || {
-                tokio::task::spawn_worker_local(fut);
-            });
-        } else {
-            tokio::spawn(fut);
-        }
+        shared.transport.spawn_connection(fut);
     }
 }
 
@@ -242,8 +217,9 @@ impl From<ureq_proto::Error> for Fatal {
     }
 }
 
-async fn serve_connection<S>(mut conn: Conn, mut service: S, idle_timeout: Option<Duration>)
+async fn serve_connection<T, S>(mut conn: Conn<T>, mut service: S, idle_timeout: Option<Duration>)
 where
+    T: Transport,
     S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
 {
     loop {
@@ -277,7 +253,7 @@ fn has_connection_close(headers: &http::HeaderMap) -> bool {
         .any(|option| option.trim().eq_ignore_ascii_case("close"))
 }
 
-async fn discard(active: &mut ActiveConn) -> Result<bool, Fatal> {
+async fn discard<T: Transport>(active: &mut ActiveConn<T>) -> Result<bool, Fatal> {
     let mut scratch = [0u8; 1024];
     let mut discarded = 0usize;
     while discarded <= DISCARD_LIMIT {
@@ -293,12 +269,13 @@ async fn discard(active: &mut ActiveConn) -> Result<bool, Fatal> {
 
 /// Runs one HTTP/1.1 exchange. Returns `Ok(Some(conn))` when the connection
 /// can be reused for another request, or `Ok(None)` once closed cleanly.
-async fn exchange<S>(
-    mut conn: Conn,
+async fn exchange<T, S>(
+    mut conn: Conn<T>,
     service: &mut S,
     idle_timeout: Option<Duration>,
-) -> Result<Option<Conn>, Fatal>
+) -> Result<Option<Conn<T>>, Fatal>
 where
+    T: Transport,
     S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
 {
     let mut reply = Reply::new()?;
@@ -364,15 +341,16 @@ where
     }
 }
 
-async fn run_with_body<S>(
-    conn: Conn,
+async fn run_with_body<T, S>(
+    conn: Conn<T>,
     head: Request<()>,
     incoming: RequestBody,
     reply: Reply<ProvideResponse>,
     service: &mut S,
     client_wants_close: bool,
-) -> Result<Option<Conn>, Fatal>
+) -> Result<Option<Conn<T>>, Fatal>
 where
+    T: Transport,
     S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
 {
     let remaining_hint = incoming.remaining();
@@ -387,7 +365,7 @@ where
         BodyError::Malformed(e) => Fatal::Protocol(e),
     })?;
     let (parts, ()) = head.into_parts();
-    let body = Body::new(MultiRingIncoming::new(slot.clone(), remaining_hint));
+    let body = Body::new(Incoming::new(slot.clone(), remaining_hint));
     let req = Request::from_parts(parts, body);
 
     let Ok(()) = poll_fn(|cx| service.poll_ready(cx)).await;
@@ -455,8 +433,8 @@ fn strip_no_content_body(response: &mut Response<Body>) {
 
 /// Sends `response` over `conn`. Returns `Ok(true)` if the connection can
 /// carry another request, or `Ok(false)` if it must close.
-async fn respond(
-    conn: &mut Conn,
+async fn respond<T: Transport>(
+    conn: &mut Conn<T>,
     reply: Reply<ProvideResponse>,
     mut response: Response<Body>,
     force_close: bool,
@@ -465,7 +443,7 @@ async fn respond(
     let (mut parts, mut body) = response.into_parts();
 
     let direct = body
-        .downcast_ref::<DirectResponseBody>()
+        .downcast_ref::<DirectResponseBody<T>>()
         .and_then(DirectResponseBody::take_writer);
 
     if force_close && !has_connection_close(&parts.headers) {
@@ -615,7 +593,7 @@ async fn respond(
     Ok(!cleanup.must_close_connection())
 }
 
-async fn refuse(conn: &mut Conn, response: &[u8]) -> Result<(), Fatal> {
+async fn refuse<T: Transport>(conn: &mut Conn<T>, response: &[u8]) -> Result<(), Fatal> {
     conn.output()?.extend_from_slice(response);
     conn.flush().await?;
     Ok(())

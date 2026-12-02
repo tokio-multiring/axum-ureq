@@ -1,4 +1,5 @@
-//! Registered-buffer response bodies with a standard streaming fallback.
+//! Response bodies sent from the transport's own buffers, with a standard
+//! streaming fallback.
 
 use std::future::Future;
 use std::io;
@@ -11,32 +12,33 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http_body::{Frame, SizeHint};
 use tokio::sync::mpsc;
-use tokio_multiring::{FixedBuf, Reclaim, Segment};
 use ureq_proto::server::Reply;
 use ureq_proto::server::state::SendBody;
 
 use crate::conn::Conn;
+use crate::transport::{IoBuf, Segment, Transport};
 
 const FALLBACK_CHUNK: usize = 16 * 1024;
 const FALLBACK_QUEUE: usize = 2;
 
-enum Sink<'a> {
+enum Sink<'a, T: Transport> {
     Direct {
-        conn: &'a mut Conn,
+        conn: &'a mut Conn<T>,
         body: &'a mut Reply<SendBody>,
     },
     Stream(mpsc::Sender<Bytes>),
 }
 
 /// Sink passed to [`DirectWrite::write_to`]. On the native connection it sends
-/// registered buffers directly; under a body wrapper or another HTTP server it
-/// yields bounded, copied `Bytes` frames through the normal Body interface.
-pub struct BodySink<'a> {
-    inner: Sink<'a>,
+/// the transport's buffers directly; under a body wrapper or another HTTP
+/// server it yields bounded, copied `Bytes` frames through the normal Body
+/// interface.
+pub struct BodySink<'a, T: Transport> {
+    inner: Sink<'a, T>,
 }
 
-impl<'a> BodySink<'a> {
-    pub(crate) fn new(conn: &'a mut Conn, body: &'a mut Reply<SendBody>) -> Self {
+impl<'a, T: Transport> BodySink<'a, T> {
+    pub(crate) fn new(conn: &'a mut Conn<T>, body: &'a mut Reply<SendBody>) -> Self {
         Self {
             inner: Sink::Direct { conn, body },
         }
@@ -72,9 +74,9 @@ impl<'a> BodySink<'a> {
     /// Body wrappers receive copied frames and retain their normal semantics.
     pub async fn send_vectored(
         &mut self,
-        bufs: Vec<FixedBuf>,
+        bufs: Vec<T::Buf>,
         segments: &[Segment],
-    ) -> (io::Result<()>, Vec<FixedBuf>) {
+    ) -> (io::Result<()>, Vec<T::Buf>) {
         if let Sink::Direct { conn, body } = &mut self.inner
             && !body.is_chunked()
         {
@@ -94,13 +96,13 @@ impl<'a> BodySink<'a> {
         (Ok(()), bufs)
     }
 
-    /// Sends registered buffers without copying. Call only when
+    /// Sends buffers without copying. Call only when
     /// [`Self::zero_copy`] is true and the response is not chunked.
     pub async fn send_zero_copy(
         &mut self,
-        bufs: Vec<FixedBuf>,
+        bufs: Vec<T::Buf>,
         segments: &[Segment],
-    ) -> (io::Result<()>, Option<Reclaim>) {
+    ) -> (io::Result<()>, Option<T::Reclaim>) {
         let Sink::Direct { conn, body } = &mut self.inner else {
             return (
                 Err(io::Error::new(
@@ -159,19 +161,20 @@ impl<'a> BodySink<'a> {
     }
 }
 
-/// A response producer that can use registered-buffer and zero-copy sends on
-/// the native server, with ordinary streaming semantics under Body middleware.
-pub trait DirectWrite: Send + 'static {
+/// A response producer that can send the transport's buffers, without copying
+/// where it supports that, on the native server, with ordinary streaming
+/// semantics under Body middleware.
+pub trait DirectWrite<T: Transport>: Send + 'static {
     fn write_to<'a>(
         self: Box<Self>,
-        sink: &'a mut BodySink<'a>,
+        sink: &'a mut BodySink<'a, T>,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
 }
 
 /// The capability is owned by the actual Body. A response extension cannot
 /// prove middleware left that body intact, so no side channel is used.
-pub(crate) struct DirectResponseBody {
-    writer: Mutex<Option<Box<dyn DirectWrite>>>,
+pub(crate) struct DirectResponseBody<T: Transport> {
+    writer: Mutex<Option<Box<dyn DirectWrite<T>>>>,
     receiver: Option<mpsc::Receiver<Bytes>>,
     producer: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
     result: Option<io::Result<()>>,
@@ -179,8 +182,8 @@ pub(crate) struct DirectResponseBody {
     done: bool,
 }
 
-impl DirectResponseBody {
-    pub(crate) fn take_writer(&self) -> Option<Box<dyn DirectWrite>> {
+impl<T: Transport> DirectResponseBody<T> {
+    pub(crate) fn take_writer(&self) -> Option<Box<dyn DirectWrite<T>>> {
         self.writer
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -188,7 +191,7 @@ impl DirectResponseBody {
     }
 }
 
-impl http_body::Body for DirectResponseBody {
+impl<T: Transport> http_body::Body for DirectResponseBody<T> {
     type Data = Bytes;
     type Error = io::Error;
 
@@ -269,7 +272,10 @@ impl http_body::Body for DirectResponseBody {
 /// Builds a response whose actual Body owns the producer. Header-only
 /// middleware preserves the native fast path; body wrappers use its bounded
 /// standard-body fallback, and replacing the body drops the producer.
-pub fn direct_response(head: http::Response<()>, writer: impl DirectWrite) -> Response {
+pub fn direct_response<T: Transport>(
+    head: http::Response<()>,
+    writer: impl DirectWrite<T>,
+) -> Response {
     let (parts, ()) = head.into_parts();
     let remaining = parts
         .headers
@@ -278,7 +284,7 @@ pub fn direct_response(head: http::Response<()>, writer: impl DirectWrite) -> Re
         .and_then(|v| v.parse().ok());
     Response::from_parts(
         parts,
-        Body::new(DirectResponseBody {
+        Body::new(DirectResponseBody::<T> {
             writer: Mutex::new(Some(Box::new(writer))),
             receiver: None,
             producer: None,
@@ -295,7 +301,7 @@ pub struct DirectResponse {
 }
 
 impl DirectResponse {
-    pub fn new(head: http::Response<()>, writer: impl DirectWrite) -> Self {
+    pub fn new<T: Transport>(head: http::Response<()>, writer: impl DirectWrite<T>) -> Self {
         Self {
             response: direct_response(head, writer),
         }

@@ -1,13 +1,13 @@
-//! Request-body bridge between `ureq-proto` + `tokio-multiring` and Axum.
+//! Request-body bridge between `ureq-proto` and Axum.
 //!
 //! Two interfaces share the same underlying connection handoff slot:
 //!
-//! - [`MultiRingIncoming`] implements [`http_body::Body`] so every standard Axum
+//! - [`Incoming`] implements [`http_body::Body`] so every standard Axum
 //!   extractor (`Bytes`, `String`, `Json`, `Body`, Tower middleware) works
 //!   unmodified.
 //! - [`DirectBody`] implements [`axum::extract::FromRequest`] so handlers that
-//!   want direct io_uring `recv_vectored` into registered [`FixedBuf`]s (and
-//!   explicit `100 Continue` timing) can claim the connection without copying.
+//!   want to receive into the transport's own buffers (and explicit
+//!   `100 Continue` timing) can claim the connection without copying.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -17,17 +17,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
+use crate::conn::{Conn, Filled};
+use crate::transport::{Segment, Transport};
 use axum::body::Body;
 use axum::extract::{FromRequest, Request};
 use bytes::{Bytes, BytesMut};
 use http_body::{Frame, SizeHint};
-use tokio_multiring::{FixedBuf, Segment};
-
-use crate::conn::{Conn, Filled};
 
 /// Live read half loaned out while a handler or response consumes its body.
-pub(crate) struct ActiveConn {
-    pub(crate) conn: Conn,
+pub(crate) struct ActiveConn<T: Transport> {
+    pub(crate) conn: Conn<T>,
     pub(crate) body: ureq_proto::server::RequestBody,
     pub(crate) io_error: bool,
 }
@@ -44,13 +43,13 @@ enum ContinueState {
 }
 
 /// Serializes the optional interim response against the final response head.
-struct ContinueGate {
+struct ContinueGate<T: Transport> {
     state: tokio::sync::Mutex<ContinueState>,
-    multiring: tokio_multiring::MultiRing,
-    fd: Arc<std::os::fd::OwnedFd>,
+    transport: T,
+    stream: Arc<T::Stream>,
 }
 
-impl ContinueGate {
+impl<T: Transport> ContinueGate<T> {
     /// Complete any started interim send before permitting final output. Its
     /// future lives in the gate, so cancelling an individual body read neither
     /// cancels nor duplicates a partially submitted 100 response.
@@ -63,11 +62,11 @@ impl ContinueGate {
             }
             let bytes = bytes.clone();
             let expected = bytes.len();
-            let multiring = self.multiring.clone();
-            let fd = self.fd.clone();
+            let transport = self.transport.clone();
+            let stream = self.stream.clone();
             *state = ContinueState::Sending {
                 expected,
-                operation: Box::pin(async move { multiring.send_bytes(fd, bytes).await }),
+                operation: Box::pin(async move { transport.send_bytes(&stream, bytes).await }),
             };
         }
         if let ContinueState::Sending {
@@ -129,16 +128,25 @@ impl Drop for ReaderLease {
 
 /// Shared ownership of the request read half. The response driver owns one
 /// reference; an incoming Body (or its pending read) owns another.
-#[derive(Clone)]
-pub(crate) struct ConnSlot {
-    inner: Arc<Mutex<Option<Box<ActiveConn>>>>,
-    gate: Arc<ContinueGate>,
+pub(crate) struct ConnSlot<T: Transport> {
+    inner: Arc<Mutex<Option<Box<ActiveConn<T>>>>>,
+    gate: Arc<ContinueGate<T>>,
     readers: Arc<Readers>,
 }
 
-impl ConnSlot {
-    pub(crate) fn new(mut active: ActiveConn) -> Result<Self, BodyError> {
-        let (multiring, fd) = active.conn.transport();
+impl<T: Transport> Clone for ConnSlot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            gate: self.gate.clone(),
+            readers: self.readers.clone(),
+        }
+    }
+}
+
+impl<T: Transport> ConnSlot<T> {
+    pub(crate) fn new(mut active: ActiveConn<T>) -> Result<Self, BodyError> {
+        let (transport, stream) = active.conn.transport();
         let mut interim = [0; 64];
         let used = active
             .body
@@ -154,20 +162,20 @@ impl ConnSlot {
             readers: Arc::new(Readers::default()),
             gate: Arc::new(ContinueGate {
                 state: tokio::sync::Mutex::new(state),
-                multiring,
-                fd,
+                transport,
+                stream,
             }),
         })
     }
 
-    pub(crate) fn take(&self) -> Option<Box<ActiveConn>> {
+    pub(crate) fn take(&self) -> Option<Box<ActiveConn<T>>> {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
 
-    pub(crate) fn put(&self, active: Box<ActiveConn>) {
+    pub(crate) fn put(&self, active: Box<ActiveConn<T>>) {
         *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = Some(active);
         self.readers.changed.notify_waiters();
     }
@@ -271,8 +279,8 @@ impl From<io::Error> for BodyError {
 
 /// Decodes body bytes from `conn` into `output` (which must be non-empty).
 /// Returns `0` only once the body has ended.
-pub(crate) async fn read_body_into(
-    conn: &mut Conn,
+pub(crate) async fn read_body_into<T: Transport>(
+    conn: &mut Conn<T>,
     body: &mut ureq_proto::server::RequestBody,
     output: &mut [u8],
 ) -> Result<usize, BodyError> {
@@ -301,37 +309,38 @@ pub(crate) async fn read_body_into(
     Ok(0)
 }
 
-/// Extractor for direct io_uring request body reception.
+/// Extractor for receiving a request body directly from the connection.
 ///
-/// When running on `axum-ureq`, this claims the underlying connection and
-/// `ureq-proto` body state directly — enabling `recv_vectored` into
-/// registered [`FixedBuf`]s and explicit `Expect: 100-continue` approval.
+/// When running on an `axum-ureq` [`Server`](crate::Server) over `T`, this
+/// claims the underlying connection and `ureq-proto` body state directly,
+/// enabling `recv_vectored` into the transport's buffers and explicit
+/// `Expect: 100-continue` approval.
 ///
 /// When running on another server (such as standard `axum::serve` / Hyper),
 /// [`DirectBody::from_request`] transparently captures the standard
 /// [`axum::body::Body`] in [`DirectBody::Fallback`], so a single Axum handler
 /// compiles and runs on both runtimes.
-pub enum DirectBody {
+pub enum DirectBody<T: Transport> {
     /// Request has no body (e.g. `Content-Length: 0` or GET).
     Empty,
-    /// Live io_uring connection + `ureq-proto` body state.
-    Direct(MultiRingDirectBody),
+    /// Live connection + `ureq-proto` body state.
+    Direct(DirectReader<T>),
     /// Standard Axum body (when served by Hyper / `axum::serve` or after a
     /// body-wrapping middleware).
     Fallback(Body),
 }
 
-impl<S: Send + Sync> FromRequest<S> for DirectBody {
+impl<S: Send + Sync, T: Transport> FromRequest<S> for DirectBody<T> {
     type Rejection = Infallible;
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
         // The capability belongs to the concrete Body, not the request's
         // extensions: replacing or wrapping that Body must select the fallback.
-        if let Some(incoming) = req.body().downcast_ref::<MultiRingIncoming>()
+        if let Some(incoming) = req.body().downcast_ref::<Incoming<T>>()
             && let IncomingState::Idle(slot) = &incoming.state
             && let Some(active) = slot.take()
         {
-            return Ok(DirectBody::Direct(MultiRingDirectBody {
+            return Ok(DirectBody::Direct(DirectReader {
                 slot: slot.clone(),
                 active: Some(active),
                 _lease: incoming.lease.clone(),
@@ -346,24 +355,24 @@ impl<S: Send + Sync> FromRequest<S> for DirectBody {
     }
 }
 
-/// Direct io_uring request body handle returned inside [`DirectBody::Direct`].
+/// Direct request body handle returned inside [`DirectBody::Direct`].
 ///
 /// Returns the request read half to the server automatically on drop so it
 /// can drain unread input and decide whether the connection can be reused.
-pub struct MultiRingDirectBody {
-    slot: ConnSlot,
-    active: Option<Box<ActiveConn>>,
+pub struct DirectReader<T: Transport> {
+    slot: ConnSlot<T>,
+    active: Option<Box<ActiveConn<T>>>,
     _lease: ReaderLease,
 }
 
-impl MultiRingDirectBody {
-    fn active(&self) -> &ActiveConn {
+impl<T: Transport> DirectReader<T> {
+    fn active(&self) -> &ActiveConn<T> {
         self.active
             .as_deref()
             .expect("active connection is present")
     }
 
-    fn active_mut(&mut self) -> &mut ActiveConn {
+    fn active_mut(&mut self) -> &mut ActiveConn<T> {
         self.active
             .as_deref_mut()
             .expect("active connection is present")
@@ -399,9 +408,9 @@ impl MultiRingDirectBody {
     /// segment length exceeds [`Self::remaining`].
     pub async fn recv_vectored(
         &mut self,
-        bufs: Vec<FixedBuf>,
+        bufs: Vec<T::Buf>,
         segments: &[Segment],
-    ) -> (Result<usize, BodyError>, Vec<FixedBuf>) {
+    ) -> (Result<usize, BodyError>, Vec<T::Buf>) {
         let expected: usize = segments.iter().map(|s| s.len).sum();
         {
             let active = self.active();
@@ -499,7 +508,7 @@ impl MultiRingDirectBody {
     }
 }
 
-impl Drop for MultiRingDirectBody {
+impl<T: Transport> Drop for DirectReader<T> {
     fn drop(&mut self) {
         if let Some(active) = self.active.take() {
             self.slot.put(active);
@@ -511,17 +520,18 @@ impl Drop for MultiRingDirectBody {
 /// [`http_body::Body`] (for `Bytes`, `Json`, `Body::into_data_stream`, etc.).
 const STREAM_CHUNK: usize = 16 * 1024;
 
-type ReadFut = Pin<Box<dyn Future<Output = (Option<Result<Bytes, io::Error>>, ConnSlot)> + Send>>;
+type ReadFut<T> =
+    Pin<Box<dyn Future<Output = (Option<Result<Bytes, io::Error>>, ConnSlot<T>)> + Send>>;
 
 /// The request read half while a read future has it. It goes back to the
 /// slot when the future is done with it, and also when the future is
 /// dropped part of the way: the server needs it to send the response.
-struct Loan {
-    slot: ConnSlot,
-    active: Option<Box<ActiveConn>>,
+struct Loan<T: Transport> {
+    slot: ConnSlot<T>,
+    active: Option<Box<ActiveConn<T>>>,
 }
 
-impl Loan {
+impl<T: Transport> Loan<T> {
     /// Reads the next piece of the body, or `None` at its end.
     async fn read(&mut self) -> Option<Result<Bytes, io::Error>> {
         if let Err(error) = self.slot.accept_continue().await {
@@ -553,7 +563,7 @@ impl Loan {
     }
 }
 
-impl Drop for Loan {
+impl<T: Transport> Drop for Loan<T> {
     fn drop(&mut self) {
         if let Some(active) = self.active.take() {
             self.slot.put(active);
@@ -561,23 +571,23 @@ impl Drop for Loan {
     }
 }
 
-enum IncomingState {
-    Idle(ConnSlot),
-    Reading(ReadFut),
+enum IncomingState<T: Transport> {
+    Idle(ConnSlot<T>),
+    Reading(ReadFut<T>),
     Done,
 }
 
 /// [`http_body::Body`] adapter for standard Axum request body extractors.
-pub(crate) struct MultiRingIncoming {
-    state: IncomingState,
+pub(crate) struct Incoming<T: Transport> {
+    state: IncomingState<T>,
     remaining_hint: Option<u64>,
     // Declared last so a pending read is cancelled before the lease wakes the
     // connection driver during Drop.
     lease: ReaderLease,
 }
 
-impl MultiRingIncoming {
-    pub(crate) fn new(slot: ConnSlot, remaining_hint: Option<u64>) -> Self {
+impl<T: Transport> Incoming<T> {
+    pub(crate) fn new(slot: ConnSlot<T>, remaining_hint: Option<u64>) -> Self {
         let lease = slot.lease();
         Self {
             state: IncomingState::Idle(slot),
@@ -587,7 +597,7 @@ impl MultiRingIncoming {
     }
 }
 
-impl http_body::Body for MultiRingIncoming {
+impl<T: Transport> http_body::Body for Incoming<T> {
     type Data = Bytes;
     type Error = io::Error;
 
@@ -653,7 +663,7 @@ impl http_body::Body for MultiRingIncoming {
                         slot,
                         active: Some(active),
                     };
-                    let fut: ReadFut = Box::pin(async move {
+                    let fut: ReadFut<T> = Box::pin(async move {
                         let item = loan.read().await;
                         let slot = loan.slot.clone();
                         drop(loan);

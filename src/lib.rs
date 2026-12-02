@@ -1,24 +1,34 @@
 //! Serve real [`axum::Router`]s (and any compatible [`tower_service::Service`])
-//! over [`tokio_multiring::MultiRing`] (`io_uring`) and `ureq-proto`.
+//! over `ureq-proto`, on a [`Transport`] of your choice.
 //!
 //! Ordinary Axum routes, extractors, responses, and Tower middleware work
-//! unmodified. Handlers that want direct `io_uring` registered-buffer and
-//! zero-copy I/O can additionally opt into:
+//! unmodified. Handlers that want to use the transport's own buffers can
+//! additionally opt into:
 //!
 //! - [`DirectBody`]: an Axum [`FromRequest`](axum::extract::FromRequest)
-//!   extractor for direct `recv_vectored` into [`tokio_multiring::FixedBuf`]s
-//!   and explicit `Expect: 100-continue` approval (with transparent fallback to
+//!   extractor for receiving straight into the transport's buffers and
+//!   explicit `Expect: 100-continue` approval (with transparent fallback to
 //!   [`axum::body::Body`] when running on Hyper / `axum::serve`).
 //! - [`DirectResponse`] / [`direct_response`] / [`DirectWrite`]: an Axum
 //!   [`IntoResponse`](axum::response::IntoResponse) hook that writes straight
-//!   to [`BodySink`] with vectored / zero-copy `send_zc` sends. Body-transforming
-//!   middleware and other HTTP servers use a bounded standard-body fallback.
+//!   to [`BodySink`] with vectored and, where the transport has them,
+//!   zero-copy sends. Body-transforming middleware and other HTTP servers use
+//!   a bounded standard-body fallback.
+//!
+//! Transports:
+//!
+//! - `multiring` feature: [`multiring::MultiRingTransport`], `io_uring` with
+//!   registered buffers and zero-copy sends.
 
 mod conn;
 mod incoming;
+#[cfg(feature = "multiring")]
+pub mod multiring;
 mod outgoing;
 mod server;
+mod transport;
 
-pub use incoming::{BodyError, DirectBody, MultiRingDirectBody};
+pub use incoming::{BodyError, DirectBody, DirectReader};
 pub use outgoing::{BodySink, DirectResponse, DirectWrite, direct_response};
 pub use server::{Config, Server, ZeroCopy};
+pub use transport::{IoBuf, Segment, Transport};
