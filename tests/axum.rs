@@ -14,36 +14,38 @@ use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum_ureq::multiring::MultiRingTransport;
-use axum_ureq::{BodySink, Config, DirectResponse, DirectWrite, Segment, Server, ZeroCopy};
+use axum_ureq::tokio_net::{HeapBuf, TokioTransport};
+use axum_ureq::{
+    BodySink, Config, DirectBody, DirectResponse, DirectWrite, IoBuf, Segment, Server, Transport,
+    ZeroCopy,
+};
 use bytes::Bytes;
 use futures_util::stream;
 use tokio::runtime::{Builder, Runtime};
-use tokio_multiring::{BufferPool, MultiRing};
+use tokio_multiring::{BufferPool, FixedBuf, MultiRing, Reclaim};
 
-type DirectBody = axum_ureq::DirectBody<MultiRingTransport>;
+/// A transport to run the tests on, with what they need to drive it.
+trait Backend: 'static {
+    type T: Transport;
+    type Pool: Clone + Send + Sync + 'static;
 
-fn transport(multiring: MultiRing) -> MultiRingTransport {
-    MultiRingTransport::new(multiring, true)
+    fn runtime(pool: Option<Self::Pool>) -> (Runtime, Self::T);
+    fn pool(buf_size: usize, count: usize) -> Self::Pool;
+    fn acquire(pool: &Self::Pool) -> impl Future<Output = Buf<Self>> + Send;
+    fn reclaimed(
+        reclaim: <Self::T as Transport>::Reclaim,
+    ) -> impl Future<Output = Vec<Buf<Self>>> + Send;
 }
 
-struct Harness {
-    addr: SocketAddr,
-    _rt: Runtime,
-}
+type Buf<B> = <<B as Backend>::T as Transport>::Buf;
 
-impl Harness {
-    fn start(router: Router, zero_copy: ZeroCopy, pool: Option<BufferPool>) -> Self {
-        Self::start_with_connections(router, zero_copy, pool, 32)
-    }
+struct Multiring;
 
-    fn start_with_connections(
-        router: Router,
-        zero_copy: ZeroCopy,
-        pool: Option<BufferPool>,
-        connections: usize,
-    ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+impl Backend for Multiring {
+    type T = MultiRingTransport;
+    type Pool = BufferPool;
+
+    fn runtime(pool: Option<BufferPool>) -> (Runtime, MultiRingTransport) {
         let mut builder = Builder::new_multi_thread();
         builder.worker_threads(2).enable_time();
         let multiring = MultiRing::install(
@@ -54,22 +56,53 @@ impl Harness {
             },
         );
         let rt = builder.build().unwrap();
-        rt.block_on(async {
-            let server = Server::new(
-                transport(multiring),
-                Config {
-                    connections,
-                    head_buffer: 4096,
-                    zero_copy,
-                    idle_timeout: None,
-                },
-            )
-            .unwrap();
-            server.listen(listener, router).unwrap();
-        });
-        Self { addr, _rt: rt }
+        (rt, MultiRingTransport::new(multiring, true))
     }
 
+    fn pool(buf_size: usize, count: usize) -> BufferPool {
+        BufferPool::without_huge_pages(buf_size, count).unwrap()
+    }
+
+    async fn acquire(pool: &BufferPool) -> FixedBuf {
+        pool.acquire().await
+    }
+
+    async fn reclaimed(reclaim: Reclaim) -> Vec<FixedBuf> {
+        reclaim.await.bufs
+    }
+}
+
+struct TokioNet;
+
+impl Backend for TokioNet {
+    type T = TokioTransport;
+    type Pool = usize;
+
+    fn runtime(_pool: Option<usize>) -> (Runtime, TokioTransport) {
+        let mut builder = Builder::new_multi_thread();
+        builder.worker_threads(2).enable_all();
+        (builder.build().unwrap(), TokioTransport)
+    }
+
+    fn pool(buf_size: usize, _count: usize) -> usize {
+        buf_size
+    }
+
+    async fn acquire(buf_size: &usize) -> HeapBuf {
+        HeapBuf::new(*buf_size)
+    }
+
+    async fn reclaimed(bufs: Vec<HeapBuf>) -> Vec<HeapBuf> {
+        bufs
+    }
+}
+
+struct Harness {
+    addr: SocketAddr,
+    _rt: Runtime,
+}
+
+impl Harness {
     fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(self.addr).unwrap();
         stream.set_nodelay(true).unwrap();
@@ -78,6 +111,45 @@ impl Harness {
             .unwrap();
         stream
     }
+}
+
+fn serve<B: Backend>(
+    listener: TcpListener,
+    router: Router,
+    config: Config,
+    pool: Option<B::Pool>,
+) -> Harness {
+    let addr = listener.local_addr().unwrap();
+    let (rt, transport) = B::runtime(pool);
+    rt.block_on(async {
+        let server = Server::new(transport, config).unwrap();
+        server.listen(listener, router).unwrap();
+    });
+    Harness { addr, _rt: rt }
+}
+
+fn start<B: Backend>(router: Router, zero_copy: ZeroCopy, pool: Option<B::Pool>) -> Harness {
+    start_with_connections::<B>(router, zero_copy, pool, 32)
+}
+
+fn start_with_connections<B: Backend>(
+    router: Router,
+    zero_copy: ZeroCopy,
+    pool: Option<B::Pool>,
+    connections: usize,
+) -> Harness {
+    let config = Config {
+        connections,
+        head_buffer: 4096,
+        zero_copy,
+        idle_timeout: None,
+    };
+    serve::<B>(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        router,
+        config,
+        pool,
+    )
 }
 
 fn read_some(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
@@ -164,8 +236,7 @@ fn read_response(stream: &mut TcpStream) -> (u16, String, Vec<u8>) {
     (status, head, body)
 }
 
-#[test]
-fn routing_extractors_keep_alive_and_head() {
+fn routing_extractors_keep_alive_and_head<B: Backend>() {
     let router = Router::new()
         .route(
             "/hello/{name}",
@@ -178,7 +249,7 @@ fn routing_extractors_keep_alive_and_head() {
         )
         .route("/empty", get(|| async { StatusCode::NO_CONTENT }));
 
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
     let mut s = h.connect();
 
     s.write_all(b"GET /hello/louis?bang=! HTTP/1.1\r\nhost: test\r\n\r\n")
@@ -205,8 +276,7 @@ fn routing_extractors_keep_alive_and_head() {
     assert!(body.is_empty());
 }
 
-#[test]
-fn standard_body_extractors_and_chunked_streaming() {
+fn standard_body_extractors_and_chunked_streaming<B: Backend>() {
     let router = Router::new()
         .route(
             "/echo",
@@ -224,7 +294,7 @@ fn standard_body_extractors_and_chunked_streaming() {
             }),
         );
 
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
     let mut s = h.connect();
 
     // Content-Length upload
@@ -261,8 +331,7 @@ fn standard_body_extractors_and_chunked_streaming() {
     assert_eq!(body, b"chunk-1-chunk-2-chunk-3");
 }
 
-#[test]
-fn expect_100_continue_accept_and_reject() {
+fn expect_100_continue_accept_and_reject<B: Backend>() {
     let router = Router::new()
         .route(
             "/ok",
@@ -270,7 +339,7 @@ fn expect_100_continue_accept_and_reject() {
         )
         .route("/deny", put(|| async { StatusCode::FORBIDDEN }));
 
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
 
     // Accepted lazily when handler reads Bytes
     let mut s = h.connect();
@@ -297,21 +366,20 @@ fn expect_100_continue_accept_and_reject() {
     assert!(head.to_ascii_lowercase().contains("connection: close"));
 }
 
-#[test]
-fn direct_body_and_direct_response_with_middleware() {
-    struct PoolWriter {
-        pool: BufferPool,
+fn direct_body_and_direct_response_with_middleware<B: Backend>() {
+    struct PoolWriter<K: Backend> {
+        pool: K::Pool,
         data: Arc<Vec<u8>>,
         use_zc: bool,
     }
 
-    impl DirectWrite<MultiRingTransport> for PoolWriter {
+    impl<K: Backend> DirectWrite<K::T> for PoolWriter<K> {
         fn write_to<'a>(
             self: Box<Self>,
-            sink: &'a mut BodySink<'a, MultiRingTransport>,
+            sink: &'a mut BodySink<'a, K::T>,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
             Box::pin(async move {
-                let mut buf = self.pool.acquire().await;
+                let mut buf = K::acquire(&self.pool).await;
                 let mut off = 0;
                 while off < self.data.len() {
                     buf.clear();
@@ -324,7 +392,7 @@ fn direct_body_and_direct_response_with_middleware() {
                     if self.use_zc && sink.zero_copy() {
                         let (res, reclaim) = sink.send_zero_copy(vec![buf], &seg).await;
                         res?;
-                        let mut reclaimed = reclaim.unwrap().await.bufs;
+                        let mut reclaimed = K::reclaimed(reclaim.unwrap()).await;
                         buf = reclaimed.pop().unwrap();
                     } else {
                         let (res, mut returned) = sink.send_vectored(vec![buf], &seg).await;
@@ -339,8 +407,8 @@ fn direct_body_and_direct_response_with_middleware() {
     }
 
     #[derive(Clone)]
-    struct AppState {
-        pool: BufferPool,
+    struct AppState<P> {
+        pool: P,
     }
 
     async fn add_header(req: axum::extract::Request, next: Next) -> axum::response::Response {
@@ -350,48 +418,50 @@ fn direct_body_and_direct_response_with_middleware() {
         resp
     }
 
-    let pool = BufferPool::without_huge_pages(64 * 1024, 16).unwrap();
+    let pool = B::pool(64 * 1024, 16);
     let state = AppState { pool: pool.clone() };
 
     let router = Router::new()
         .route(
             "/upload",
-            put(|State(st): State<AppState>, body: DirectBody| async move {
-                let DirectBody::Direct(mut direct) = body else {
-                    panic!("expected DirectBody::Direct on axum-ureq");
-                };
-                direct.accept_100().await.unwrap();
-                let mut total = 0usize;
-                let mut buf = st.pool.acquire().await;
-                while !direct.is_ended() {
-                    buf.clear();
-                    if let Some(rem) = direct.remaining()
-                        && !direct.has_pending()
-                    {
-                        let want = (rem as usize).min(buf.capacity());
-                        let seg = [Segment {
-                            buf: 0,
-                            start: 0,
-                            len: want,
-                        }];
-                        let (res, mut bufs) = direct.recv_vectored(vec![buf], &seg).await;
-                        buf = bufs.pop().unwrap();
-                        total += res.unwrap();
-                    } else {
-                        let n = direct.read_into(buf.spare_capacity_mut()).await.unwrap();
-                        if n == 0 {
-                            break;
+            put(
+                |State(st): State<AppState<B::Pool>>, body: DirectBody<B::T>| async move {
+                    let DirectBody::Direct(mut direct) = body else {
+                        panic!("expected DirectBody::Direct on axum-ureq");
+                    };
+                    direct.accept_100().await.unwrap();
+                    let mut total = 0usize;
+                    let mut buf = B::acquire(&st.pool).await;
+                    while !direct.is_ended() {
+                        buf.clear();
+                        if let Some(rem) = direct.remaining()
+                            && !direct.has_pending()
+                        {
+                            let want = (rem as usize).min(buf.capacity());
+                            let seg = [Segment {
+                                buf: 0,
+                                start: 0,
+                                len: want,
+                            }];
+                            let (res, mut bufs) = direct.recv_vectored(vec![buf], &seg).await;
+                            buf = bufs.pop().unwrap();
+                            total += res.unwrap();
+                        } else {
+                            let n = direct.read_into(buf.spare_capacity_mut()).await.unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            total += n;
                         }
-                        total += n;
                     }
-                }
-                format!("direct:{total}")
-            }),
+                    format!("direct:{total}")
+                },
+            ),
         )
         .route(
             "/download/{mode}",
             get(
-                |State(st): State<AppState>, Path(mode): Path<String>| async move {
+                |State(st): State<AppState<B::Pool>>, Path(mode): Path<String>| async move {
                     let payload =
                         Arc::new((0..200_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
                     let head = Response::builder()
@@ -401,7 +471,7 @@ fn direct_body_and_direct_response_with_middleware() {
                         .unwrap();
                     DirectResponse::new(
                         head,
-                        PoolWriter {
+                        PoolWriter::<B> {
                             pool: st.pool,
                             data: payload,
                             use_zc: mode == "zc",
@@ -414,7 +484,7 @@ fn direct_body_and_direct_response_with_middleware() {
         .layer(middleware::from_fn(add_header))
         .with_state(state);
 
-    let h = Harness::start(router, ZeroCopy::Always, Some(pool));
+    let h = start::<B>(router, ZeroCopy::Always, Some(pool));
     let mut s = h.connect();
 
     // DirectBody upload with 100-continue
@@ -460,13 +530,12 @@ fn direct_body_and_direct_response_with_middleware() {
     assert_eq!(body, expected);
 }
 
-#[test]
-fn unread_body_discard_abandon_and_error_responses() {
+fn unread_body_discard_abandon_and_error_responses<B: Backend>() {
     let router = Router::new()
         .route("/ignore", post(|| async { "ignored" }))
         .route("/ping", get(|| async { "pong" }));
 
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
 
     // Small unread body is discarded and connection stays reusable.
     let mut s = h.connect();
@@ -513,30 +582,18 @@ fn unread_body_discard_abandon_and_error_responses() {
     assert_eq!(status, 431);
 }
 
-#[test]
-fn idle_timeout_closes_quiet_connection() {
+fn idle_timeout_closes_quiet_connection<B: Backend>() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut builder = Builder::new_multi_thread();
-    builder.worker_threads(2).enable_time();
-    let multiring = MultiRing::install(&mut builder, tokio_multiring::Config::default());
-    let rt = builder.build().unwrap();
-    rt.block_on(async {
-        let router = Router::new().route("/ping", get(|| async { "pong" }));
-        let server = Server::new(
-            transport(multiring),
-            Config {
-                connections: 8,
-                head_buffer: 4096,
-                zero_copy: ZeroCopy::Never,
-                idle_timeout: Some(Duration::from_millis(120)),
-            },
-        )
-        .unwrap();
-        server.listen(listener, router).unwrap();
-    });
+    let router = Router::new().route("/ping", get(|| async { "pong" }));
+    let config = Config {
+        connections: 8,
+        head_buffer: 4096,
+        zero_copy: ZeroCopy::Never,
+        idle_timeout: Some(Duration::from_millis(120)),
+    };
+    let h = serve::<B>(listener, router, config, None);
 
-    let mut s = TcpStream::connect(addr).unwrap();
+    let mut s = TcpStream::connect(h.addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     // First request succeeds
     s.write_all(b"GET /ping HTTP/1.1\r\nhost: test\r\n\r\n")
@@ -551,8 +608,7 @@ fn idle_timeout_closes_quiet_connection() {
     assert_eq!(n, 0, "idle connection should be closed by server");
 }
 
-#[test]
-fn large_standard_body_direct_and_zc_paths() {
+fn large_standard_body_direct_and_zc_paths<B: Backend>() {
     let big: bytes::Bytes = (0..2_500_000usize)
         .map(|i| (i % 251) as u8)
         .collect::<Vec<_>>()
@@ -584,7 +640,7 @@ fn large_standard_body_direct_and_zc_paths() {
     };
 
     for zc in [ZeroCopy::Never, ZeroCopy::Always] {
-        let h = Harness::start(make_router(), zc, None);
+        let h = start::<B>(make_router(), zc, None);
         let mut s = h.connect();
 
         s.write_all(b"GET /single HTTP/1.1\r\nhost: test\r\n\r\n")
@@ -609,7 +665,7 @@ fn large_standard_body_direct_and_zc_paths() {
     }
 }
 
-async fn echo_direct_body(body: DirectBody) -> String {
+async fn echo_direct_body<T: Transport>(body: DirectBody<T>) -> String {
     let bytes = match body {
         DirectBody::Direct(mut direct) => {
             let mut bytes = Vec::new();
@@ -629,8 +685,7 @@ async fn echo_direct_body(body: DirectBody) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
-#[test]
-fn direct_extractor_respects_replaced_request_body() {
+fn direct_extractor_respects_replaced_request_body<B: Backend>() {
     async fn replace(req: axum::extract::Request, next: Next) -> axum::response::Response {
         let (parts, _) = req.into_parts();
         next.run(axum::extract::Request::from_parts(
@@ -640,9 +695,9 @@ fn direct_extractor_respects_replaced_request_body() {
         .await
     }
     let router = Router::new()
-        .route("/", post(echo_direct_body))
+        .route("/", post(echo_direct_body::<B::T>))
         .layer(middleware::from_fn(replace));
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     let mut stream = harness.connect();
     stream
         .write_all(b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 8\r\n\r\noriginal")
@@ -652,8 +707,7 @@ fn direct_extractor_respects_replaced_request_body() {
     assert_eq!(body, b"replacement");
 }
 
-#[test]
-fn direct_extractor_respects_wrapped_request_body() {
+fn direct_extractor_respects_wrapped_request_body<B: Backend>() {
     async fn uppercase(req: axum::extract::Request, next: Next) -> axum::response::Response {
         use http_body_util::BodyExt;
         let (parts, body) = req.into_parts();
@@ -663,9 +717,9 @@ fn direct_extractor_respects_wrapped_request_body() {
             .await
     }
     let router = Router::new()
-        .route("/", post(echo_direct_body))
+        .route("/", post(echo_direct_body::<B::T>))
         .layer(middleware::from_fn(uppercase));
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     let mut stream = harness.connect();
     stream
         .write_all(b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 8\r\n\r\noriginal")
@@ -675,12 +729,11 @@ fn direct_extractor_respects_wrapped_request_body() {
     assert_eq!(body, b"ORIGINAL");
 }
 
-#[test]
-fn streaming_request_body_can_be_returned_as_response() {
+fn streaming_request_body_can_be_returned_as_response<B: Backend>() {
     let router = Router::new()
         .route("/", post(|body: Body| async move { body }))
         .route("/next", get(|| async { "next" }));
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     let mut stream = harness.connect();
     stream
         .write_all(b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 8\r\n\r\noriginal")
@@ -698,17 +751,17 @@ fn streaming_request_body_can_be_returned_as_response() {
 
 struct TextWriter(&'static [u8]);
 
-impl DirectWrite<MultiRingTransport> for TextWriter {
+impl<T: Transport> DirectWrite<T> for TextWriter {
     fn write_to<'a>(
         self: Box<Self>,
-        sink: &'a mut BodySink<'a, MultiRingTransport>,
+        sink: &'a mut BodySink<'a, T>,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
         Box::pin(async move { sink.write_bytes(self.0).await })
     }
 }
 
-fn text_response() -> axum::response::Response {
-    DirectResponse::new(
+fn text_response<T: Transport>() -> axum::response::Response {
+    DirectResponse::new::<T>(
         Response::builder()
             .header(header::CONTENT_LENGTH, 8)
             .body(())
@@ -718,8 +771,7 @@ fn text_response() -> axum::response::Response {
     .into_response()
 }
 
-#[test]
-fn direct_response_respects_body_replacement() {
+fn direct_response_respects_body_replacement<B: Backend>() {
     async fn replace(req: axum::extract::Request, next: Next) -> axum::response::Response {
         let mut response = next.run(req).await;
         *response.body_mut() = Body::empty();
@@ -729,9 +781,9 @@ fn direct_response_respects_body_replacement() {
         response
     }
     let router = Router::new()
-        .route("/", get(|| async { text_response() }))
+        .route("/", get(|| async { text_response::<B::T>() }))
         .layer(middleware::from_fn(replace));
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     let mut stream = harness.connect();
     stream
         .write_all(b"GET / HTTP/1.1\r\nhost: test\r\n\r\n")
@@ -741,8 +793,7 @@ fn direct_response_respects_body_replacement() {
     assert!(body.is_empty());
 }
 
-#[test]
-fn direct_response_respects_body_wrapper() {
+fn direct_response_respects_body_wrapper<B: Backend>() {
     async fn uppercase(req: axum::extract::Request, next: Next) -> axum::response::Response {
         use http_body_util::BodyExt;
         next.run(req).await.map(|body| {
@@ -754,9 +805,9 @@ fn direct_response_respects_body_wrapper() {
         })
     }
     let router = Router::new()
-        .route("/", get(|| async { text_response() }))
+        .route("/", get(|| async { text_response::<B::T>() }))
         .layer(middleware::from_fn(uppercase));
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     let mut stream = harness.connect();
     stream
         .write_all(b"GET / HTTP/1.1\r\nhost: test\r\n\r\n")
@@ -776,8 +827,7 @@ fn read_head(stream: &mut TcpStream) -> String {
     String::from_utf8(head).unwrap()
 }
 
-#[test]
-fn streaming_prefix_and_expect_continue_precede_upload() {
+fn streaming_prefix_and_expect_continue_precede_upload<B: Backend>() {
     use futures_util::StreamExt;
     let router = Router::new()
         .route(
@@ -789,7 +839,7 @@ fn streaming_prefix_and_expect_continue_precede_upload() {
             }),
         )
         .route("/next", get(|| async { "next" }));
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     let mut stream = harness.connect();
     stream
         .write_all(
@@ -816,12 +866,11 @@ fn streaming_prefix_and_expect_continue_precede_upload() {
     assert_eq!(read_response(&mut stream).2, b"next");
 }
 
-#[test]
-fn ignored_request_body_does_not_delay_final_response() {
+fn ignored_request_body_does_not_delay_final_response<B: Backend>() {
     let router = Router::new()
         .route("/", post(|| async { StatusCode::PAYLOAD_TOO_LARGE }))
         .route("/next", get(|| async { "next" }));
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     let mut stream = harness.connect();
     stream
         .write_all(b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 8\r\n\r\n")
@@ -834,12 +883,11 @@ fn ignored_request_body_does_not_delay_final_response() {
     assert_eq!(read_response(&mut stream).2, b"next");
 }
 
-#[test]
-fn direct_extraction_follows_body_when_middleware_swaps_requests() {
+fn direct_extraction_follows_body_when_middleware_swaps_requests<B: Backend>() {
     type Waiting = (Body, tokio::sync::oneshot::Sender<Body>);
     let waiting = Arc::new(tokio::sync::Mutex::new(None::<Waiting>));
     let router = Router::new()
-        .route("/", post(echo_direct_body))
+        .route("/", post(echo_direct_body::<B::T>))
         .layer(middleware::from_fn({
             let waiting = waiting.clone();
             move |req: axum::extract::Request, next: Next| {
@@ -864,7 +912,7 @@ fn direct_extraction_follows_body_when_middleware_swaps_requests() {
                 }
             }
         }));
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     std::thread::scope(|scope| {
         let first = scope.spawn(|| {
             let mut s = harness.connect();
@@ -885,7 +933,10 @@ fn direct_extraction_follows_body_when_middleware_swaps_requests() {
 
 #[test]
 fn direct_response_works_as_a_standard_body_without_a_runtime() {
-    let mut body = std::pin::pin!(axum::body::to_bytes(text_response().into_body(), 1024));
+    let mut body = std::pin::pin!(axum::body::to_bytes(
+        text_response::<TokioTransport>().into_body(),
+        1024
+    ));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let std::task::Poll::Ready(bytes) = body.as_mut().poll(&mut cx) else {
         panic!("an immediately ready producer should finish without a runtime");
@@ -906,10 +957,10 @@ async fn direct_response_fallback_is_bounded_and_cancelled_on_drop() {
             self.dropped.store(true, Ordering::SeqCst);
         }
     }
-    impl DirectWrite<MultiRingTransport> for Writer {
+    impl DirectWrite<TokioTransport> for Writer {
         fn write_to<'a>(
             self: Box<Self>,
-            sink: &'a mut BodySink<'a, MultiRingTransport>,
+            sink: &'a mut BodySink<'a, TokioTransport>,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
             Box::pin(async move {
                 assert!(!sink.zero_copy());
@@ -955,8 +1006,7 @@ async fn direct_response_fallback_is_bounded_and_cancelled_on_drop() {
     );
 }
 
-#[test]
-fn retained_idle_body_can_read_after_response() {
+fn retained_idle_body_can_read_after_response<B: Backend>() {
     let release = Arc::new(tokio::sync::Notify::new());
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let router = Router::new()
@@ -979,7 +1029,7 @@ fn retained_idle_body_can_read_after_response() {
             }),
         )
         .route("/next", get(|| async { "next" }));
-    let harness = Harness::start_with_connections(router, ZeroCopy::Never, None, 1);
+    let harness = start_with_connections::<B>(router, ZeroCopy::Never, None, 1);
     let mut stream = harness.connect();
     stream
         .write_all(b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 8\r\n\r\noriginal")
@@ -996,8 +1046,7 @@ fn retained_idle_body_can_read_after_response() {
     assert_eq!(read_response(&mut stream).2, b"next");
 }
 
-#[test]
-fn cancelled_retained_read_returns_head_buffers_before_reuse() {
+fn cancelled_retained_read_returns_head_buffers_before_reuse<B: Backend>() {
     use http_body_util::BodyExt;
     let release = Arc::new(tokio::sync::Notify::new());
     let router = Router::new()
@@ -1028,7 +1077,7 @@ fn cancelled_retained_read_returns_head_buffers_before_reuse() {
             }),
         )
         .route("/next", get(|| async { "next" }));
-    let harness = Harness::start_with_connections(router, ZeroCopy::Never, None, 1);
+    let harness = start_with_connections::<B>(router, ZeroCopy::Never, None, 1);
     let mut first = harness.connect();
     first
         .write_all(b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 8\r\n\r\n")
@@ -1051,21 +1100,20 @@ fn cancelled_retained_read_returns_head_buffers_before_reuse() {
     assert_eq!(read_response(&mut next).2, b"next");
 }
 
-#[test]
-fn cancelled_direct_receive_poisoned_connection_is_not_reused() {
+fn cancelled_direct_receive_poisoned_connection_is_not_reused<B: Backend>() {
     use std::task::Poll;
-    let pool = BufferPool::new(4096, 1).unwrap();
+    let pool = B::pool(4096, 1);
     let handler_pool = pool.clone();
     let router = Router::new()
         .route(
             "/",
-            post(move |body: DirectBody| {
+            post(move |body: DirectBody<B::T>| {
                 let pool = handler_pool.clone();
                 async move {
                     let DirectBody::Direct(mut body) = body else {
                         panic!("native direct body expected")
                     };
-                    let buf = pool.acquire().await;
+                    let buf = B::acquire(&pool).await;
                     let segments = [Segment {
                         buf: 0,
                         start: 0,
@@ -1084,7 +1132,7 @@ fn cancelled_direct_receive_poisoned_connection_is_not_reused() {
             }),
         )
         .route("/next", get(|| async { "next" }));
-    let harness = Harness::start_with_connections(router, ZeroCopy::Never, Some(pool), 1);
+    let harness = start_with_connections::<B>(router, ZeroCopy::Never, Some(pool), 1);
     let mut first = harness.connect();
     first
         .write_all(b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 8\r\n\r\n")
@@ -1105,8 +1153,7 @@ fn cancelled_direct_receive_poisoned_connection_is_not_reused() {
     assert_eq!(read_response(&mut next).2, b"next");
 }
 
-#[test]
-fn closing_response_reports_eof_before_waiting_for_retained_body() {
+fn closing_response_reports_eof_before_waiting_for_retained_body<B: Backend>() {
     let release = Arc::new(tokio::sync::Notify::new());
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let router = Router::new().route(
@@ -1128,7 +1175,7 @@ fn closing_response_reports_eof_before_waiting_for_retained_body() {
             }
         }),
     );
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     let mut stream = harness.connect();
     stream.write_all(b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 8\r\nconnection: close\r\n\r\noriginal").unwrap();
     assert_eq!(read_response(&mut stream).2, b"accepted");
@@ -1140,21 +1187,20 @@ fn closing_response_reports_eof_before_waiting_for_retained_body() {
     );
 }
 
-#[test]
-fn caught_direct_send_cancellation_closes_without_serving_pipeline() {
+fn caught_direct_send_cancellation_closes_without_serving_pipeline<B: Backend>() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct CancelWriter {
-        pool: BufferPool,
+    struct CancelWriter<K: Backend> {
+        pool: K::Pool,
         zc: bool,
     }
-    impl DirectWrite<MultiRingTransport> for CancelWriter {
+    impl<K: Backend> DirectWrite<K::T> for CancelWriter<K> {
         fn write_to<'a>(
             self: Box<Self>,
-            sink: &'a mut BodySink<'a, MultiRingTransport>,
+            sink: &'a mut BodySink<'a, K::T>,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
             Box::pin(async move {
                 sink.flush().await?;
-                let mut buf = self.pool.acquire().await;
+                let mut buf = K::acquire(&self.pool).await;
                 buf.extend_from_slice(b"original");
                 let segments = [Segment {
                     buf: 0,
@@ -1181,7 +1227,7 @@ fn caught_direct_send_cancellation_closes_without_serving_pipeline() {
         }
     }
     for zc in [false, true] {
-        let pool = BufferPool::without_huge_pages(4096, 4).unwrap();
+        let pool = B::pool(4096, 4);
         let writer_pool = pool.clone();
         let next_calls = Arc::new(AtomicUsize::new(0));
         let router = Router::new()
@@ -1195,7 +1241,7 @@ fn caught_direct_send_cancellation_closes_without_serving_pipeline() {
                                 .header(header::CONTENT_LENGTH, 8)
                                 .body(())
                                 .unwrap(),
-                            CancelWriter { pool, zc },
+                            CancelWriter::<B> { pool, zc },
                         )
                     }
                 }),
@@ -1210,7 +1256,7 @@ fn caught_direct_send_cancellation_closes_without_serving_pipeline() {
                     }
                 }),
             );
-        let harness = Harness::start(router, ZeroCopy::Always, Some(pool));
+        let harness = start::<B>(router, ZeroCopy::Always, Some(pool));
         let mut stream = harness.connect();
         stream
             .write_all(
@@ -1225,11 +1271,10 @@ fn caught_direct_send_cancellation_closes_without_serving_pipeline() {
     }
 }
 
-#[test]
-fn cancelled_continue_wait_still_finishes_interim_before_final_response() {
+fn cancelled_continue_wait_still_finishes_interim_before_final_response<B: Backend>() {
     let router = Router::new().route(
         "/",
-        post(|body: DirectBody| async move {
+        post(|body: DirectBody<B::T>| async move {
             let DirectBody::Direct(mut body) = body else {
                 panic!("direct body expected")
             };
@@ -1244,7 +1289,7 @@ fn cancelled_continue_wait_still_finishes_interim_before_final_response() {
             StatusCode::PAYLOAD_TOO_LARGE
         }),
     );
-    let harness = Harness::start(router, ZeroCopy::Never, None);
+    let harness = start::<B>(router, ZeroCopy::Never, None);
     let mut stream = harness.connect();
     stream.write_all(b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 100000\r\nexpect: 100-continue\r\n\r\n").unwrap();
     assert!(read_head(&mut stream).starts_with("HTTP/1.1 100 "));
@@ -1252,8 +1297,7 @@ fn cancelled_continue_wait_still_finishes_interim_before_final_response() {
     assert_eq!(read_some(&mut stream, &mut [0; 1]), 0);
 }
 
-#[test]
-fn terminal_request_error_closes_even_if_failed_body_is_retained() {
+fn terminal_request_error_closes_even_if_failed_body_is_retained<B: Backend>() {
     use http_body_util::BodyExt;
     let release = Arc::new(tokio::sync::Notify::new());
     let router = Router::new()
@@ -1278,7 +1322,7 @@ fn terminal_request_error_closes_even_if_failed_body_is_retained() {
             }),
         )
         .route("/next", get(|| async { "next" }));
-    let harness = Harness::start_with_connections(router, ZeroCopy::Never, None, 1);
+    let harness = start_with_connections::<B>(router, ZeroCopy::Never, None, 1);
     let mut stream = harness.connect();
     stream
         .write_all(b"POST / HTTP/1.1\r\nhost: test\r\ntransfer-encoding: chunked\r\n\r\nZ\r\n")
@@ -1295,8 +1339,7 @@ fn terminal_request_error_closes_even_if_failed_body_is_retained() {
 
 /// A handler that gives up on a slow request body still gets its response
 /// to the client.
-#[test]
-fn response_survives_a_cancelled_request_body_read() {
+fn response_survives_a_cancelled_request_body_read<B: Backend>() {
     let router = Router::new().route(
         "/slow",
         post(|body: Body| async move {
@@ -1311,7 +1354,7 @@ fn response_survives_a_cancelled_request_body_read() {
             }
         }),
     );
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
 
     let mut s = h.connect();
     s.write_all(b"POST /slow HTTP/1.1\r\nhost: test\r\ncontent-length: 10\r\n\r\n012")
@@ -1322,8 +1365,7 @@ fn response_survives_a_cancelled_request_body_read() {
 }
 
 /// A response head larger than the head buffer is sent in pieces.
-#[test]
-fn response_head_larger_than_the_head_buffer() {
+fn response_head_larger_than_the_head_buffer<B: Backend>() {
     let router = Router::new().route(
         "/cookies",
         get(|| async {
@@ -1337,7 +1379,7 @@ fn response_head_larger_than_the_head_buffer() {
             response
         }),
     );
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
 
     let mut s = h.connect();
     s.write_all(b"GET /cookies HTTP/1.1\r\nhost: test\r\n\r\n")
@@ -1349,12 +1391,11 @@ fn response_head_larger_than_the_head_buffer() {
 }
 
 /// The body of a HEAD request is content, not the next request.
-#[test]
-fn head_request_body_is_not_parsed_as_a_request() {
+fn head_request_body_is_not_parsed_as_a_request<B: Backend>() {
     let router = Router::new()
         .route("/item", get(|| async { "item" }))
         .route("/smuggled", get(|| async { "smuggled" }));
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
 
     let smuggled = "GET /smuggled HTTP/1.1\r\nhost: test\r\n\r\n";
     let request = format!(
@@ -1382,12 +1423,11 @@ fn head_request_body_is_not_parsed_as_a_request() {
 }
 
 /// A 204 goes out without the body a handler attached to it.
-#[test]
-fn no_content_response_drops_a_body() {
+fn no_content_response_drops_a_body<B: Backend>() {
     let router = Router::new()
         .route("/empty", get(|| async { (StatusCode::NO_CONTENT, "x") }))
         .route("/ping", get(|| async { "pong" }));
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
 
     let mut s = h.connect();
     s.write_all(b"GET /empty HTTP/1.1\r\nhost: test\r\n\r\n")
@@ -1405,13 +1445,12 @@ fn no_content_response_drops_a_body() {
 
 /// A response that cannot be put on the wire becomes a 500, not a closed
 /// connection.
-#[test]
-fn unsendable_response_becomes_a_server_error() {
+fn unsendable_response_becomes_a_server_error<B: Backend>() {
     let router = Router::new().route(
         "/early",
         get(|| async { (StatusCode::SWITCHING_PROTOCOLS, "x") }),
     );
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
 
     let mut s = h.connect();
     s.write_all(b"GET /early HTTP/1.1\r\nhost: test\r\n\r\n")
@@ -1423,23 +1462,13 @@ fn unsendable_response_becomes_a_server_error() {
 
 /// `Server::listen` puts a non-blocking listener into blocking mode so
 /// `io_uring` accept does not spin on `WouldBlock`.
-#[test]
-fn nonblocking_listener_is_accepted_cleanly() {
+fn nonblocking_listener_is_accepted_cleanly<B: Backend>() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route("/ping", get(|| async { "pong" }));
+    let h = serve::<B>(listener, router, Config::default(), None);
 
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.worker_threads(2).enable_time();
-    let multiring = MultiRing::install(&mut builder, tokio_multiring::Config::default());
-    let rt = builder.build().unwrap();
-    rt.block_on(async {
-        let router = Router::new().route("/ping", get(|| async { "pong" }));
-        let server = Server::new(transport(multiring), Config::default()).unwrap();
-        server.listen(listener, router).unwrap();
-    });
-
-    let mut s = TcpStream::connect(addr).unwrap();
+    let mut s = TcpStream::connect(h.addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     s.write_all(b"GET /ping HTTP/1.1\r\nhost: test\r\n\r\n")
         .unwrap();
@@ -1451,13 +1480,12 @@ fn nonblocking_listener_is_accepted_cleanly() {
 /// `DirectReader::recv_vectored` validates framing preconditions before
 /// issuing a socket receive, so an oversized or chunked read returns
 /// `InvalidInput` without corrupting the connection or panicking.
-#[test]
-fn direct_body_recv_vectored_validates_preconditions() {
-    let pool = BufferPool::new(4096, 4).unwrap();
+fn direct_body_recv_vectored_validates_preconditions<B: Backend>() {
+    let pool = B::pool(4096, 4);
     let pool_handler = pool.clone();
     let router = Router::new().route(
         "/check",
-        put(move |body: DirectBody| {
+        put(move |body: DirectBody<B::T>| {
             let pool = pool_handler.clone();
             async move {
                 let DirectBody::Direct(mut direct) = body else {
@@ -1469,7 +1497,7 @@ fn direct_body_recv_vectored_validates_preconditions() {
                     let _ = direct.read_into(&mut tmp).await.unwrap();
                 }
                 let rem = direct.remaining().unwrap_or(0) as usize;
-                let buf = pool.acquire().await;
+                let buf = B::acquire(&pool).await;
                 // Ask for more bytes than remain (or chunked): must fail
                 // immediately with InvalidInput without touching the socket.
                 let (res, mut bufs) = direct
@@ -1508,7 +1536,7 @@ fn direct_body_recv_vectored_validates_preconditions() {
         }),
     );
 
-    let h = Harness::start(router, ZeroCopy::Never, Some(pool));
+    let h = start::<B>(router, ZeroCopy::Never, Some(pool));
     let mut s = h.connect();
     // Send headers alone first, then body after brief pause so `has_pending` is false.
     s.write_all(b"PUT /check HTTP/1.1\r\nhost: test\r\ncontent-length: 5\r\n\r\n")
@@ -1523,8 +1551,7 @@ fn direct_body_recv_vectored_validates_preconditions() {
 /// `Expect: 100-continue` request must drop the body before checking
 /// `before_response`, so no `100 Continue` is sent and `connection: close` is
 /// emitted.
-#[test]
-fn no_content_with_attached_request_body_does_not_send_100_continue() {
+fn no_content_with_attached_request_body_does_not_send_100_continue<B: Backend>() {
     let router = Router::new().route(
         "/reject",
         put(|req: axum::extract::Request| async move {
@@ -1534,7 +1561,7 @@ fn no_content_with_attached_request_body_does_not_send_100_continue() {
                 .unwrap()
         }),
     );
-    let h = Harness::start(router, ZeroCopy::Never, None);
+    let h = start::<B>(router, ZeroCopy::Never, None);
     let mut s = h.connect();
     s.write_all(
         b"PUT /reject HTTP/1.1\r\nhost: test\r\nexpect: 100-continue\r\ncontent-length: 100000\r\n\r\n",
@@ -1547,3 +1574,86 @@ fn no_content_with_attached_request_body_does_not_send_100_continue() {
         "expected connection: close: {head}"
     );
 }
+
+macro_rules! on_backend {
+    ($module:ident, $backend:ty, $($test:ident),* $(,)?) => {
+        mod $module {
+            $(
+                #[test]
+                fn $test() {
+                    super::$test::<$backend>();
+                }
+            )*
+        }
+    };
+}
+
+on_backend!(
+    multiring,
+    super::Multiring,
+    routing_extractors_keep_alive_and_head,
+    standard_body_extractors_and_chunked_streaming,
+    expect_100_continue_accept_and_reject,
+    direct_body_and_direct_response_with_middleware,
+    unread_body_discard_abandon_and_error_responses,
+    idle_timeout_closes_quiet_connection,
+    large_standard_body_direct_and_zc_paths,
+    direct_extractor_respects_replaced_request_body,
+    direct_extractor_respects_wrapped_request_body,
+    streaming_request_body_can_be_returned_as_response,
+    direct_response_respects_body_replacement,
+    direct_response_respects_body_wrapper,
+    streaming_prefix_and_expect_continue_precede_upload,
+    ignored_request_body_does_not_delay_final_response,
+    direct_extraction_follows_body_when_middleware_swaps_requests,
+    retained_idle_body_can_read_after_response,
+    cancelled_retained_read_returns_head_buffers_before_reuse,
+    cancelled_direct_receive_poisoned_connection_is_not_reused,
+    closing_response_reports_eof_before_waiting_for_retained_body,
+    terminal_request_error_closes_even_if_failed_body_is_retained,
+    response_survives_a_cancelled_request_body_read,
+    response_head_larger_than_the_head_buffer,
+    head_request_body_is_not_parsed_as_a_request,
+    no_content_response_drops_a_body,
+    unsendable_response_becomes_a_server_error,
+    nonblocking_listener_is_accepted_cleanly,
+    direct_body_recv_vectored_validates_preconditions,
+    no_content_with_attached_request_body_does_not_send_100_continue,
+    // These cancel a send after its first poll, which on io_uring is always
+    // pending. A readiness-based send of a few bytes finishes at once.
+    caught_direct_send_cancellation_closes_without_serving_pipeline,
+    cancelled_continue_wait_still_finishes_interim_before_final_response,
+);
+
+on_backend!(
+    tokio_net,
+    super::TokioNet,
+    routing_extractors_keep_alive_and_head,
+    standard_body_extractors_and_chunked_streaming,
+    expect_100_continue_accept_and_reject,
+    direct_body_and_direct_response_with_middleware,
+    unread_body_discard_abandon_and_error_responses,
+    idle_timeout_closes_quiet_connection,
+    large_standard_body_direct_and_zc_paths,
+    direct_extractor_respects_replaced_request_body,
+    direct_extractor_respects_wrapped_request_body,
+    streaming_request_body_can_be_returned_as_response,
+    direct_response_respects_body_replacement,
+    direct_response_respects_body_wrapper,
+    streaming_prefix_and_expect_continue_precede_upload,
+    ignored_request_body_does_not_delay_final_response,
+    direct_extraction_follows_body_when_middleware_swaps_requests,
+    retained_idle_body_can_read_after_response,
+    cancelled_retained_read_returns_head_buffers_before_reuse,
+    cancelled_direct_receive_poisoned_connection_is_not_reused,
+    closing_response_reports_eof_before_waiting_for_retained_body,
+    terminal_request_error_closes_even_if_failed_body_is_retained,
+    response_survives_a_cancelled_request_body_read,
+    response_head_larger_than_the_head_buffer,
+    head_request_body_is_not_parsed_as_a_request,
+    no_content_response_drops_a_body,
+    unsendable_response_becomes_a_server_error,
+    nonblocking_listener_is_accepted_cleanly,
+    direct_body_recv_vectored_validates_preconditions,
+    no_content_with_attached_request_body_does_not_send_100_continue,
+);

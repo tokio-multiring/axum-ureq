@@ -58,6 +58,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "log",
+ "socket2",
  "tokio",
  "tokio-multiring",
  "tower",

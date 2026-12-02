@@ -17,6 +17,8 @@
 //!
 //! Transports:
 //!
+//! - `tokio-net` feature (default): [`tokio_net::TokioTransport`], stock Tokio
+//!   sockets.
 //! - `multiring` feature: [`multiring::MultiRingTransport`], `io_uring` with
 //!   registered buffers and zero-copy sends.
 
@@ -26,6 +28,8 @@ mod incoming;
 pub mod multiring;
 mod outgoing;
 mod server;
+#[cfg(feature = "tokio-net")]
+pub mod tokio_net;
 mod transport;
 
 pub use incoming::{BodyError, DirectBody, DirectReader};
