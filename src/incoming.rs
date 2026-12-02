@@ -303,7 +303,7 @@ pub(crate) async fn read_body_into(
 
 /// Extractor for direct io_uring request body reception.
 ///
-/// When running on `multiring-axum`, this claims the underlying connection and
+/// When running on `axum-ureq`, this claims the underlying connection and
 /// `ureq-proto` body state directly — enabling `recv_vectored` into
 /// registered [`FixedBuf`]s and explicit `Expect: 100-continue` approval.
 ///

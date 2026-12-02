@@ -15,7 +15,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use bytes::Bytes;
 use futures_util::stream;
-use multiring_axum::{BodySink, Config, DirectBody, DirectResponse, DirectWrite, Server, ZeroCopy};
+use axum_ureq::{BodySink, Config, DirectBody, DirectResponse, DirectWrite, Server, ZeroCopy};
 use tokio::runtime::{Builder, Runtime};
 use tokio_multiring::{BufferPool, MultiRing, Segment};
 
@@ -352,7 +352,7 @@ fn direct_body_and_direct_response_with_middleware() {
             "/upload",
             put(|State(st): State<AppState>, body: DirectBody| async move {
                 let DirectBody::Direct(mut direct) = body else {
-                    panic!("expected DirectBody::Direct on multiring-axum");
+                    panic!("expected DirectBody::Direct on axum-ureq");
                 };
                 direct.accept_100().await.unwrap();
                 let mut total = 0usize;
@@ -1479,7 +1479,7 @@ fn direct_body_recv_vectored_validates_preconditions() {
                     .await;
                 let err = res.expect_err("oversized recv_vectored must fail");
                 assert!(
-                    matches!(err, multiring_axum::BodyError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
+                    matches!(err, axum_ureq::BodyError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
                     "unexpected error: {err:?}"
                 );
                 // Connection is still unpoisoned: normal read succeeds.

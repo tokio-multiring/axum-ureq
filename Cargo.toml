@@ -1,9 +1,9 @@
 [package]
-name = "multiring-axum"
+name = "axum-ureq"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Serve axum Routers over tokio-multiring (io_uring) and ureq-proto"
+description = "Serve axum Routers over ureq-proto"
 repository = "https://github.com/tokio-multiring/axum-ureq"
 license = "MIT"
 publish = false
