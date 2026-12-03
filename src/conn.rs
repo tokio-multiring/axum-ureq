@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-use crate::transport::{IoBuf, Segment, Transport};
+use crate::transport::{IoBuf, Segment, Transport, total_len};
 use bytes::Bytes;
 
 /// How long a connection being closed is kept open for the client to finish
@@ -153,7 +153,7 @@ impl<T: Transport> Conn<T> {
     pub(crate) async fn recv_vectored(
         &mut self,
         bufs: Vec<T::Buf>,
-        segments: &[Segment],
+        segments: &[T::Segment],
     ) -> (io::Result<usize>, Vec<T::Buf>) {
         assert!(self.pending().is_empty());
         self.transport
@@ -217,7 +217,7 @@ impl<T: Transport> Conn<T> {
     pub(crate) async fn send_vectored(
         &mut self,
         mut bufs: Vec<T::Buf>,
-        segments: &[Segment],
+        segments: &[T::Segment],
     ) -> (io::Result<()>, Vec<T::Buf>) {
         if let Err(error) = self.check_output() {
             return (Err(error), bufs);
@@ -231,13 +231,13 @@ impl<T: Transport> Conn<T> {
             let head_index = bufs.len();
             bufs.push(head);
             let mut combined = Vec::with_capacity(segments.len() + 1);
-            combined.push(Segment {
+            combined.push(T::Segment::from(Segment {
                 buf: head_index,
                 start: 0,
                 len: head_len,
-            });
+            }));
             combined.extend_from_slice(segments);
-            let expected: usize = combined.iter().map(|s| s.len).sum();
+            let expected = total_len(&combined);
             let (sent, mut bufs) = self
                 .transport
                 .send_vectored(&self.stream, bufs, &combined)
@@ -254,7 +254,7 @@ impl<T: Transport> Conn<T> {
             return (result, bufs);
         }
 
-        let expected: usize = segments.iter().map(|segment| segment.len).sum();
+        let expected = total_len(segments);
         let (sent, bufs) = self
             .transport
             .send_vectored(&self.stream, bufs, segments)
@@ -273,12 +273,12 @@ impl<T: Transport> Conn<T> {
     pub(crate) async fn send_zero_copy(
         &mut self,
         bufs: Vec<T::Buf>,
-        segments: &[Segment],
+        segments: &[T::Segment],
     ) -> (io::Result<()>, T::Reclaim) {
         debug_assert!(!self.has_output());
         debug_assert!(!self.write_interrupted);
         self.write_interrupted = true;
-        let expected: usize = segments.iter().map(|segment| segment.len).sum();
+        let expected = total_len(segments);
         let (sent, reclaim) = self
             .transport
             .send_zc_vectored(&self.stream, bufs, segments)

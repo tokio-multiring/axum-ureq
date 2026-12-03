@@ -16,7 +16,7 @@ use ureq_proto::server::Reply;
 use ureq_proto::server::state::SendBody;
 
 use crate::conn::Conn;
-use crate::transport::{IoBuf, Segment, Transport};
+use crate::transport::{IoBuf, Segment, Transport, total_len};
 
 const FALLBACK_CHUNK: usize = 16 * 1024;
 const FALLBACK_QUEUE: usize = 2;
@@ -75,19 +75,20 @@ impl<'a, T: Transport> BodySink<'a, T> {
     pub async fn send_vectored(
         &mut self,
         bufs: Vec<T::Buf>,
-        segments: &[Segment],
+        segments: &[T::Segment],
     ) -> (io::Result<()>, Vec<T::Buf>) {
         if let Sink::Direct { conn, body } = &mut self.inner
             && !body.is_chunked()
         {
-            let len: usize = segments.iter().map(|s| s.len).sum();
+            let len = total_len(segments);
             // Validate framing BEFORE putting any bytes on the socket.
             if let Err(e) = body.consume_direct_write(len) {
                 return (Err(io::Error::new(io::ErrorKind::InvalidData, e)), bufs);
             }
             return conn.send_vectored(bufs, segments).await;
         }
-        for seg in segments {
+        for &seg in segments {
+            let seg: Segment = seg.into();
             let slice = &bufs[seg.buf][seg.start..seg.start + seg.len];
             if let Err(e) = self.write_bytes(slice).await {
                 return (Err(e), bufs);
@@ -101,7 +102,7 @@ impl<'a, T: Transport> BodySink<'a, T> {
     pub async fn send_zero_copy(
         &mut self,
         bufs: Vec<T::Buf>,
-        segments: &[Segment],
+        segments: &[T::Segment],
     ) -> (io::Result<()>, Option<T::Reclaim>) {
         let Sink::Direct { conn, body } = &mut self.inner else {
             return (
@@ -121,7 +122,7 @@ impl<'a, T: Transport> BodySink<'a, T> {
                 None,
             );
         }
-        let len: usize = segments.iter().map(|s| s.len).sum();
+        let len = total_len(segments);
         if let Err(e) = body.consume_direct_write(len) {
             return (Err(io::Error::new(io::ErrorKind::InvalidData, e)), None);
         }

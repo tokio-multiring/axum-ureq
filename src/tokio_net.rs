@@ -107,6 +107,7 @@ impl Transport for TokioTransport {
     type Listener = TcpListener;
     type Stream = TcpStream;
     type Buf = HeapBuf;
+    type Segment = Segment;
     type HeadPool = usize;
     type Reclaim = Vec<HeapBuf>;
     type Release = std::future::Ready<()>;

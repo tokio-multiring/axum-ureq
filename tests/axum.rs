@@ -13,7 +13,6 @@ use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
-use axum_ureq::multiring::MultiRingTransport;
 use axum_ureq::tokio_net::{HeapBuf, TokioTransport};
 use axum_ureq::{
     BodySink, Config, DirectBody, DirectResponse, DirectWrite, IoBuf, Segment, Server, Transport,
@@ -22,7 +21,7 @@ use axum_ureq::{
 use bytes::Bytes;
 use futures_util::stream;
 use tokio::runtime::{Builder, Runtime};
-use tokio_multiring::{BufferPool, FixedBuf, MultiRing, Reclaim};
+use tokio_multiring::{BufferPool, FixedBuf, MultiRing, MultiRingTransport, Reclaim};
 
 /// A transport to run the tests on, with what they need to drive it.
 trait Backend: 'static {
@@ -388,7 +387,8 @@ fn direct_body_and_direct_response_with_middleware<B: Backend>() {
                         buf: 0,
                         start: 0,
                         len: n,
-                    }];
+                    }
+                    .into()];
                     if self.use_zc && sink.zero_copy() {
                         let (res, reclaim) = sink.send_zero_copy(vec![buf], &seg).await;
                         res?;
@@ -442,7 +442,8 @@ fn direct_body_and_direct_response_with_middleware<B: Backend>() {
                                 buf: 0,
                                 start: 0,
                                 len: want,
-                            }];
+                            }
+                            .into()];
                             let (res, mut bufs) = direct.recv_vectored(vec![buf], &seg).await;
                             buf = bufs.pop().unwrap();
                             total += res.unwrap();
@@ -1118,7 +1119,8 @@ fn cancelled_direct_receive_poisoned_connection_is_not_reused<B: Backend>() {
                         buf: 0,
                         start: 0,
                         len: 8,
-                    }];
+                    }
+                    .into()];
                     let mut read = Box::pin(body.recv_vectored(vec![buf], &segments));
                     std::future::poll_fn(|cx| {
                         assert!(read.as_mut().poll(cx).is_pending());
@@ -1206,7 +1208,8 @@ fn caught_direct_send_cancellation_closes_without_serving_pipeline<B: Backend>()
                     buf: 0,
                     start: 0,
                     len: 8,
-                }];
+                }
+                .into()];
                 async fn cancel<F: Future>(future: F) {
                     let mut future = Box::pin(future);
                     std::future::poll_fn(|cx| {
@@ -1504,10 +1507,11 @@ fn direct_body_recv_vectored_validates_preconditions<B: Backend>() {
                     .recv_vectored(
                         vec![buf],
                         &[Segment {
-                            buf: 0,
-                            start: 0,
-                            len: rem + 1,
-                        }],
+ buf: 0,
+ start: 0,
+ len: rem + 1,
+ }
+ .into()],
                     )
                     .await;
                 let err = res.expect_err("oversized recv_vectored must fail");
@@ -1521,10 +1525,11 @@ fn direct_body_recv_vectored_validates_preconditions<B: Backend>() {
                         .recv_vectored(
                             bufs,
                             &[Segment {
-                                buf: 0,
-                                start: 0,
-                                len: rem,
-                            }],
+ buf: 0,
+ start: 0,
+ len: rem,
+ }
+ .into()],
                         )
                         .await;
                     assert_eq!(res.unwrap(), rem);

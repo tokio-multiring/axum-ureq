@@ -19,13 +19,15 @@
 //!
 //! - `tokio-net` feature (default): [`tokio_net::TokioTransport`], stock Tokio
 //!   sockets.
-//! - `multiring` feature: [`multiring::MultiRingTransport`], `io_uring` with
-//!   registered buffers and zero-copy sends.
+//! - `tokio-multiring`'s `MultiRingTransport`: `io_uring` with registered
+//!   buffers and zero-copy sends.
+//!
+//! The direct paths recognize the server's own body type through
+//! `axum::body::Body::downcast_ref`, which released axum does not have yet:
+//! build with the patched `axum-core` in `vendor/`.
 
 mod conn;
 mod incoming;
-#[cfg(feature = "multiring")]
-pub mod multiring;
 mod outgoing;
 mod server;
 #[cfg(feature = "tokio-net")]

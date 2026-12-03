@@ -22,6 +22,11 @@ pub struct Segment {
     pub len: usize,
 }
 
+/// The total length of `segments`.
+pub(crate) fn total_len<S: Copy + Into<Segment>>(segments: &[S]) -> usize {
+    segments.iter().map(|&segment| segment.into().len).sum()
+}
+
 /// A fixed-capacity byte buffer with contents followed by spare capacity.
 pub trait IoBuf: Deref<Target = [u8]> + DerefMut + Send + Sync + 'static {
     fn capacity(&self) -> usize;
@@ -63,6 +68,9 @@ pub trait Transport: Clone + Send + Sync + 'static {
     type Listener: Send + Sync + 'static;
     type Stream: Send + Sync + 'static;
     type Buf: IoBuf;
+    /// How the transport names a region of a buffer: [`Segment`], or a type
+    /// of its own that converts to and from it.
+    type Segment: Copy + From<Segment> + Into<Segment> + Send + Sync + 'static;
     /// Head buffers for connections, from [`head_pool`](Self::head_pool).
     type HeadPool: Send + Sync + 'static;
     /// Returned by [`send_zc_vectored`](Self::send_zc_vectored); resolves
@@ -127,7 +135,7 @@ pub trait Transport: Clone + Send + Sync + 'static {
         &self,
         stream: &Arc<Self::Stream>,
         bufs: Vec<Self::Buf>,
-        segments: &[Segment],
+        segments: &[Self::Segment],
     ) -> impl Future<Output = (io::Result<usize>, Vec<Self::Buf>)> + Send;
 
     /// Sends the contents of `buf` from `start` on.
@@ -143,7 +151,7 @@ pub trait Transport: Clone + Send + Sync + 'static {
         &self,
         stream: &Arc<Self::Stream>,
         bufs: Vec<Self::Buf>,
-        segments: &[Segment],
+        segments: &[Self::Segment],
     ) -> impl Future<Output = (io::Result<usize>, Vec<Self::Buf>)> + Send;
 
     /// Like [`send_vectored`](Self::send_vectored), without copying.
@@ -151,7 +159,7 @@ pub trait Transport: Clone + Send + Sync + 'static {
         &self,
         stream: &Arc<Self::Stream>,
         bufs: Vec<Self::Buf>,
-        segments: &[Segment],
+        segments: &[Self::Segment],
     ) -> impl Future<Output = (io::Result<usize>, Self::Reclaim)> + Send;
 
     fn send_bytes(

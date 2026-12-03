@@ -15,9 +15,8 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 log = "0.4"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
 socket2 = { version = "0.6", optional = true }
-tokio-multiring = { git = "https://github.com/tokio-multiring/tokio-multiring", branch = "main", optional = true }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 tower-service = "0.3"
 ureq-proto = { git = "https://github.com/tokio-multiring/ureq-proto", branch = "server-split", default-features = false, features = ["server"] }
 
@@ -25,21 +24,23 @@ ureq-proto = { git = "https://github.com/tokio-multiring/ureq-proto", branch = "
 default = ["tokio-net"]
 # Stock Tokio sockets.
 tokio-net = ["dep:socket2", "tokio/net"]
-# io_uring through tokio-multiring. Needs `--cfg tokio_unstable` and this crate's
-# tokio patched to tokio-multiring's fork, whose `worker-local` feature
-# tokio-multiring turns on (stock tokio has no such feature to name here).
-multiring = ["dep:tokio-multiring", "tokio/rt-multi-thread"]
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["json", "query", "matched-path"] }
 futures-util = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# The io_uring transport, to run the tests on it too. It depends on this crate,
+# which the patch below points back here.
+tokio-multiring = { git = "https://github.com/tokio-multiring/tokio-multiring", branch = "main", features = ["axum-ureq"] }
 tower = "0.5"
 
 [[test]]
 name = "axum"
-required-features = ["multiring", "tokio-net"]
+required-features = ["tokio-net"]
 
 [patch.crates-io]
 axum-core = { path = "vendor/axum-core" }
 tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor-wl" }
+
+[patch."https://github.com/tokio-multiring/axum-ureq"]
+axum-ureq = { path = "." }

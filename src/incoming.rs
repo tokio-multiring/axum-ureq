@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use crate::conn::{Conn, Filled};
-use crate::transport::{Segment, Transport};
+use crate::transport::{Transport, total_len};
 use axum::body::Body;
 use axum::extract::{FromRequest, Request};
 use bytes::{Bytes, BytesMut};
@@ -409,9 +409,9 @@ impl<T: Transport> DirectReader<T> {
     pub async fn recv_vectored(
         &mut self,
         bufs: Vec<T::Buf>,
-        segments: &[Segment],
+        segments: &[T::Segment],
     ) -> (Result<usize, BodyError>, Vec<T::Buf>) {
-        let expected: usize = segments.iter().map(|s| s.len).sum();
+        let expected = total_len(segments);
         {
             let active = self.active();
             if active.io_error {
