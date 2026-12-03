@@ -1,0 +1,21 @@
+[package]
+name = "axum-ureq-conformance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Tests for an axum-ureq Transport"
+repository = "https://github.com/tokio-multiring/axum-ureq"
+license = "MIT"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["json", "query", "matched-path"] }
+axum-ureq = { path = "..", default-features = false }
+bytes = "1"
+futures-util = "0.3"
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+axum-ureq = { path = "..", features = ["tokio-net"] }
+tokio = { version = "1", features = ["net"] }

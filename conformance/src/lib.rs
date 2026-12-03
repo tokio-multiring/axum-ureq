@@ -1,3 +1,14 @@
+//! Tests that a [`Transport`] passes when [`axum_ureq::Server`] works on it.
+//!
+//! Implement [`Backend`] for the transport in a test file, then define the
+//! tests there with [`transport_tests!`]:
+//!
+//! ```ignore
+//! struct MyBackend;
+//! impl axum_ureq_conformance::Backend for MyBackend { /* ... */ }
+//! axum_ureq_conformance::transport_tests!(MyBackend);
+//! ```
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -13,7 +24,6 @@ use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
-use axum_ureq::tokio_net::{HeapBuf, TokioTransport};
 use axum_ureq::{
     BodySink, Config, DirectBody, DirectResponse, DirectWrite, IoBuf, Segment, Server, Transport,
     ZeroCopy,
@@ -21,80 +31,25 @@ use axum_ureq::{
 use bytes::Bytes;
 use futures_util::stream;
 use tokio::runtime::{Builder, Runtime};
-use tokio_multiring::{BufferPool, FixedBuf, MultiRing, MultiRingTransport, Reclaim};
 
 /// A transport to run the tests on, with what they need to drive it.
-trait Backend: 'static {
+pub trait Backend: 'static {
     type T: Transport;
     type Pool: Clone + Send + Sync + 'static;
 
+    /// A multi-threaded runtime with its timer on, and a transport for it.
+    /// Handlers take their buffers from `pool`, if there is one.
     fn runtime(pool: Option<Self::Pool>) -> (Runtime, Self::T);
+    /// A source of `count` buffers of `buf_size` bytes for handlers.
     fn pool(buf_size: usize, count: usize) -> Self::Pool;
     fn acquire(pool: &Self::Pool) -> impl Future<Output = Buf<Self>> + Send;
+    /// The buffers of a zero-copy send, once the transport is done with them.
     fn reclaimed(
         reclaim: <Self::T as Transport>::Reclaim,
     ) -> impl Future<Output = Vec<Buf<Self>>> + Send;
 }
 
-type Buf<B> = <<B as Backend>::T as Transport>::Buf;
-
-struct Multiring;
-
-impl Backend for Multiring {
-    type T = MultiRingTransport;
-    type Pool = BufferPool;
-
-    fn runtime(pool: Option<BufferPool>) -> (Runtime, MultiRingTransport) {
-        let mut builder = Builder::new_multi_thread();
-        builder.worker_threads(2).enable_time();
-        let multiring = MultiRing::install(
-            &mut builder,
-            tokio_multiring::Config {
-                buffers: pool,
-                ..Default::default()
-            },
-        );
-        let rt = builder.build().unwrap();
-        (rt, MultiRingTransport::new(multiring, true))
-    }
-
-    fn pool(buf_size: usize, count: usize) -> BufferPool {
-        BufferPool::without_huge_pages(buf_size, count).unwrap()
-    }
-
-    async fn acquire(pool: &BufferPool) -> FixedBuf {
-        pool.acquire().await
-    }
-
-    async fn reclaimed(reclaim: Reclaim) -> Vec<FixedBuf> {
-        reclaim.await.bufs
-    }
-}
-
-struct TokioNet;
-
-impl Backend for TokioNet {
-    type T = TokioTransport;
-    type Pool = usize;
-
-    fn runtime(_pool: Option<usize>) -> (Runtime, TokioTransport) {
-        let mut builder = Builder::new_multi_thread();
-        builder.worker_threads(2).enable_all();
-        (builder.build().unwrap(), TokioTransport)
-    }
-
-    fn pool(buf_size: usize, _count: usize) -> usize {
-        buf_size
-    }
-
-    async fn acquire(buf_size: &usize) -> HeapBuf {
-        HeapBuf::new(*buf_size)
-    }
-
-    async fn reclaimed(bufs: Vec<HeapBuf>) -> Vec<HeapBuf> {
-        bufs
-    }
-}
+pub type Buf<B> = <<B as Backend>::T as Transport>::Buf;
 
 struct Harness {
     addr: SocketAddr,
@@ -235,7 +190,7 @@ fn read_response(stream: &mut TcpStream) -> (u16, String, Vec<u8>) {
     (status, head, body)
 }
 
-fn routing_extractors_keep_alive_and_head<B: Backend>() {
+pub fn routing_extractors_keep_alive_and_head<B: Backend>() {
     let router = Router::new()
         .route(
             "/hello/{name}",
@@ -275,7 +230,7 @@ fn routing_extractors_keep_alive_and_head<B: Backend>() {
     assert!(body.is_empty());
 }
 
-fn standard_body_extractors_and_chunked_streaming<B: Backend>() {
+pub fn standard_body_extractors_and_chunked_streaming<B: Backend>() {
     let router = Router::new()
         .route(
             "/echo",
@@ -330,7 +285,7 @@ fn standard_body_extractors_and_chunked_streaming<B: Backend>() {
     assert_eq!(body, b"chunk-1-chunk-2-chunk-3");
 }
 
-fn expect_100_continue_accept_and_reject<B: Backend>() {
+pub fn expect_100_continue_accept_and_reject<B: Backend>() {
     let router = Router::new()
         .route(
             "/ok",
@@ -365,7 +320,7 @@ fn expect_100_continue_accept_and_reject<B: Backend>() {
     assert!(head.to_ascii_lowercase().contains("connection: close"));
 }
 
-fn direct_body_and_direct_response_with_middleware<B: Backend>() {
+pub fn direct_body_and_direct_response_with_middleware<B: Backend>() {
     struct PoolWriter<K: Backend> {
         pool: K::Pool,
         data: Arc<Vec<u8>>,
@@ -531,7 +486,7 @@ fn direct_body_and_direct_response_with_middleware<B: Backend>() {
     assert_eq!(body, expected);
 }
 
-fn unread_body_discard_abandon_and_error_responses<B: Backend>() {
+pub fn unread_body_discard_abandon_and_error_responses<B: Backend>() {
     let router = Router::new()
         .route("/ignore", post(|| async { "ignored" }))
         .route("/ping", get(|| async { "pong" }));
@@ -583,7 +538,7 @@ fn unread_body_discard_abandon_and_error_responses<B: Backend>() {
     assert_eq!(status, 431);
 }
 
-fn idle_timeout_closes_quiet_connection<B: Backend>() {
+pub fn idle_timeout_closes_quiet_connection<B: Backend>() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let router = Router::new().route("/ping", get(|| async { "pong" }));
     let config = Config {
@@ -609,7 +564,7 @@ fn idle_timeout_closes_quiet_connection<B: Backend>() {
     assert_eq!(n, 0, "idle connection should be closed by server");
 }
 
-fn large_standard_body_direct_and_zc_paths<B: Backend>() {
+pub fn large_standard_body_direct_and_zc_paths<B: Backend>() {
     let big: bytes::Bytes = (0..2_500_000usize)
         .map(|i| (i % 251) as u8)
         .collect::<Vec<_>>()
@@ -686,7 +641,7 @@ async fn echo_direct_body<T: Transport>(body: DirectBody<T>) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
-fn direct_extractor_respects_replaced_request_body<B: Backend>() {
+pub fn direct_extractor_respects_replaced_request_body<B: Backend>() {
     async fn replace(req: axum::extract::Request, next: Next) -> axum::response::Response {
         let (parts, _) = req.into_parts();
         next.run(axum::extract::Request::from_parts(
@@ -708,7 +663,7 @@ fn direct_extractor_respects_replaced_request_body<B: Backend>() {
     assert_eq!(body, b"replacement");
 }
 
-fn direct_extractor_respects_wrapped_request_body<B: Backend>() {
+pub fn direct_extractor_respects_wrapped_request_body<B: Backend>() {
     async fn uppercase(req: axum::extract::Request, next: Next) -> axum::response::Response {
         use http_body_util::BodyExt;
         let (parts, body) = req.into_parts();
@@ -730,7 +685,7 @@ fn direct_extractor_respects_wrapped_request_body<B: Backend>() {
     assert_eq!(body, b"ORIGINAL");
 }
 
-fn streaming_request_body_can_be_returned_as_response<B: Backend>() {
+pub fn streaming_request_body_can_be_returned_as_response<B: Backend>() {
     let router = Router::new()
         .route("/", post(|body: Body| async move { body }))
         .route("/next", get(|| async { "next" }));
@@ -772,7 +727,7 @@ fn text_response<T: Transport>() -> axum::response::Response {
     .into_response()
 }
 
-fn direct_response_respects_body_replacement<B: Backend>() {
+pub fn direct_response_respects_body_replacement<B: Backend>() {
     async fn replace(req: axum::extract::Request, next: Next) -> axum::response::Response {
         let mut response = next.run(req).await;
         *response.body_mut() = Body::empty();
@@ -794,7 +749,7 @@ fn direct_response_respects_body_replacement<B: Backend>() {
     assert!(body.is_empty());
 }
 
-fn direct_response_respects_body_wrapper<B: Backend>() {
+pub fn direct_response_respects_body_wrapper<B: Backend>() {
     async fn uppercase(req: axum::extract::Request, next: Next) -> axum::response::Response {
         use http_body_util::BodyExt;
         next.run(req).await.map(|body| {
@@ -828,7 +783,7 @@ fn read_head(stream: &mut TcpStream) -> String {
     String::from_utf8(head).unwrap()
 }
 
-fn streaming_prefix_and_expect_continue_precede_upload<B: Backend>() {
+pub fn streaming_prefix_and_expect_continue_precede_upload<B: Backend>() {
     use futures_util::StreamExt;
     let router = Router::new()
         .route(
@@ -867,7 +822,7 @@ fn streaming_prefix_and_expect_continue_precede_upload<B: Backend>() {
     assert_eq!(read_response(&mut stream).2, b"next");
 }
 
-fn ignored_request_body_does_not_delay_final_response<B: Backend>() {
+pub fn ignored_request_body_does_not_delay_final_response<B: Backend>() {
     let router = Router::new()
         .route("/", post(|| async { StatusCode::PAYLOAD_TOO_LARGE }))
         .route("/next", get(|| async { "next" }));
@@ -884,7 +839,7 @@ fn ignored_request_body_does_not_delay_final_response<B: Backend>() {
     assert_eq!(read_response(&mut stream).2, b"next");
 }
 
-fn direct_extraction_follows_body_when_middleware_swaps_requests<B: Backend>() {
+pub fn direct_extraction_follows_body_when_middleware_swaps_requests<B: Backend>() {
     type Waiting = (Body, tokio::sync::oneshot::Sender<Body>);
     let waiting = Arc::new(tokio::sync::Mutex::new(None::<Waiting>));
     let router = Router::new()
@@ -932,10 +887,9 @@ fn direct_extraction_follows_body_when_middleware_swaps_requests<B: Backend>() {
     });
 }
 
-#[test]
-fn direct_response_works_as_a_standard_body_without_a_runtime() {
+pub fn direct_response_works_as_a_standard_body_without_a_runtime<B: Backend>() {
     let mut body = std::pin::pin!(axum::body::to_bytes(
-        text_response::<TokioTransport>().into_body(),
+        text_response::<B::T>().into_body(),
         1024
     ));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -945,8 +899,7 @@ fn direct_response_works_as_a_standard_body_without_a_runtime() {
     assert_eq!(bytes.unwrap(), "original");
 }
 
-#[tokio::test]
-async fn direct_response_fallback_is_bounded_and_cancelled_on_drop() {
+pub fn direct_response_fallback_is_bounded_and_cancelled_on_drop<B: Backend>() {
     use http_body_util::BodyExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     struct Writer {
@@ -958,10 +911,10 @@ async fn direct_response_fallback_is_bounded_and_cancelled_on_drop() {
             self.dropped.store(true, Ordering::SeqCst);
         }
     }
-    impl DirectWrite<TokioTransport> for Writer {
+    impl<T: Transport> DirectWrite<T> for Writer {
         fn write_to<'a>(
             self: Box<Self>,
-            sink: &'a mut BodySink<'a, TokioTransport>,
+            sink: &'a mut BodySink<'a, T>,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
             Box::pin(async move {
                 assert!(!sink.zero_copy());
@@ -975,7 +928,7 @@ async fn direct_response_fallback_is_bounded_and_cancelled_on_drop() {
     }
     let sent = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicBool::new(false));
-    let mut body = DirectResponse::new(
+    let mut body = DirectResponse::new::<B::T>(
         Response::new(()),
         Writer {
             sent: sent.clone(),
@@ -984,30 +937,33 @@ async fn direct_response_fallback_is_bounded_and_cancelled_on_drop() {
     )
     .into_response()
     .into_body();
-    assert_eq!(
-        body.frame()
-            .await
-            .unwrap()
-            .unwrap()
-            .into_data()
-            .unwrap()
-            .len(),
-        16 * 1024
-    );
-    // No producer task runs independently: two chunks were queued while the
-    // first poll made progress, and without polling the Body nothing advances.
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(sent.load(Ordering::SeqCst), 2);
-    drop(body);
-    assert!(
-        dropped.load(Ordering::SeqCst),
-        "cancellation must drop the producer synchronously"
-    );
+    let rt = Builder::new_current_thread().build().unwrap();
+    rt.block_on(async {
+        assert_eq!(
+            body.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .len(),
+            16 * 1024
+        );
+        // No producer task runs independently: two chunks were queued while the
+        // first poll made progress, and without polling the Body nothing advances.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+        drop(body);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "cancellation must drop the producer synchronously"
+        );
+    });
 }
 
-fn retained_idle_body_can_read_after_response<B: Backend>() {
+pub fn retained_idle_body_can_read_after_response<B: Backend>() {
     let release = Arc::new(tokio::sync::Notify::new());
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let router = Router::new()
@@ -1047,7 +1003,7 @@ fn retained_idle_body_can_read_after_response<B: Backend>() {
     assert_eq!(read_response(&mut stream).2, b"next");
 }
 
-fn cancelled_retained_read_returns_head_buffers_before_reuse<B: Backend>() {
+pub fn cancelled_retained_read_returns_head_buffers_before_reuse<B: Backend>() {
     use http_body_util::BodyExt;
     let release = Arc::new(tokio::sync::Notify::new());
     let router = Router::new()
@@ -1101,7 +1057,7 @@ fn cancelled_retained_read_returns_head_buffers_before_reuse<B: Backend>() {
     assert_eq!(read_response(&mut next).2, b"next");
 }
 
-fn cancelled_direct_receive_poisoned_connection_is_not_reused<B: Backend>() {
+pub fn cancelled_direct_receive_poisoned_connection_is_not_reused<B: Backend>() {
     use std::task::Poll;
     let pool = B::pool(4096, 1);
     let handler_pool = pool.clone();
@@ -1155,7 +1111,7 @@ fn cancelled_direct_receive_poisoned_connection_is_not_reused<B: Backend>() {
     assert_eq!(read_response(&mut next).2, b"next");
 }
 
-fn closing_response_reports_eof_before_waiting_for_retained_body<B: Backend>() {
+pub fn closing_response_reports_eof_before_waiting_for_retained_body<B: Backend>() {
     let release = Arc::new(tokio::sync::Notify::new());
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let router = Router::new().route(
@@ -1189,7 +1145,7 @@ fn closing_response_reports_eof_before_waiting_for_retained_body<B: Backend>() {
     );
 }
 
-fn caught_direct_send_cancellation_closes_without_serving_pipeline<B: Backend>() {
+pub fn caught_direct_send_cancellation_closes_without_serving_pipeline<B: Backend>() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct CancelWriter<K: Backend> {
         pool: K::Pool,
@@ -1274,7 +1230,7 @@ fn caught_direct_send_cancellation_closes_without_serving_pipeline<B: Backend>()
     }
 }
 
-fn cancelled_continue_wait_still_finishes_interim_before_final_response<B: Backend>() {
+pub fn cancelled_continue_wait_still_finishes_interim_before_final_response<B: Backend>() {
     let router = Router::new().route(
         "/",
         post(|body: DirectBody<B::T>| async move {
@@ -1300,7 +1256,7 @@ fn cancelled_continue_wait_still_finishes_interim_before_final_response<B: Backe
     assert_eq!(read_some(&mut stream, &mut [0; 1]), 0);
 }
 
-fn terminal_request_error_closes_even_if_failed_body_is_retained<B: Backend>() {
+pub fn terminal_request_error_closes_even_if_failed_body_is_retained<B: Backend>() {
     use http_body_util::BodyExt;
     let release = Arc::new(tokio::sync::Notify::new());
     let router = Router::new()
@@ -1342,7 +1298,7 @@ fn terminal_request_error_closes_even_if_failed_body_is_retained<B: Backend>() {
 
 /// A handler that gives up on a slow request body still gets its response
 /// to the client.
-fn response_survives_a_cancelled_request_body_read<B: Backend>() {
+pub fn response_survives_a_cancelled_request_body_read<B: Backend>() {
     let router = Router::new().route(
         "/slow",
         post(|body: Body| async move {
@@ -1368,7 +1324,7 @@ fn response_survives_a_cancelled_request_body_read<B: Backend>() {
 }
 
 /// A response head larger than the head buffer is sent in pieces.
-fn response_head_larger_than_the_head_buffer<B: Backend>() {
+pub fn response_head_larger_than_the_head_buffer<B: Backend>() {
     let router = Router::new().route(
         "/cookies",
         get(|| async {
@@ -1394,7 +1350,7 @@ fn response_head_larger_than_the_head_buffer<B: Backend>() {
 }
 
 /// The body of a HEAD request is content, not the next request.
-fn head_request_body_is_not_parsed_as_a_request<B: Backend>() {
+pub fn head_request_body_is_not_parsed_as_a_request<B: Backend>() {
     let router = Router::new()
         .route("/item", get(|| async { "item" }))
         .route("/smuggled", get(|| async { "smuggled" }));
@@ -1426,7 +1382,7 @@ fn head_request_body_is_not_parsed_as_a_request<B: Backend>() {
 }
 
 /// A 204 goes out without the body a handler attached to it.
-fn no_content_response_drops_a_body<B: Backend>() {
+pub fn no_content_response_drops_a_body<B: Backend>() {
     let router = Router::new()
         .route("/empty", get(|| async { (StatusCode::NO_CONTENT, "x") }))
         .route("/ping", get(|| async { "pong" }));
@@ -1448,7 +1404,7 @@ fn no_content_response_drops_a_body<B: Backend>() {
 
 /// A response that cannot be put on the wire becomes a 500, not a closed
 /// connection.
-fn unsendable_response_becomes_a_server_error<B: Backend>() {
+pub fn unsendable_response_becomes_a_server_error<B: Backend>() {
     let router = Router::new().route(
         "/early",
         get(|| async { (StatusCode::SWITCHING_PROTOCOLS, "x") }),
@@ -1465,7 +1421,7 @@ fn unsendable_response_becomes_a_server_error<B: Backend>() {
 
 /// `Server::listen` puts a non-blocking listener into blocking mode so
 /// `io_uring` accept does not spin on `WouldBlock`.
-fn nonblocking_listener_is_accepted_cleanly<B: Backend>() {
+pub fn nonblocking_listener_is_accepted_cleanly<B: Backend>() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let router = Router::new().route("/ping", get(|| async { "pong" }));
@@ -1483,7 +1439,7 @@ fn nonblocking_listener_is_accepted_cleanly<B: Backend>() {
 /// `DirectReader::recv_vectored` validates framing preconditions before
 /// issuing a socket receive, so an oversized or chunked read returns
 /// `InvalidInput` without corrupting the connection or panicking.
-fn direct_body_recv_vectored_validates_preconditions<B: Backend>() {
+pub fn direct_body_recv_vectored_validates_preconditions<B: Backend>() {
     let pool = B::pool(4096, 4);
     let pool_handler = pool.clone();
     let router = Router::new().route(
@@ -1556,7 +1512,7 @@ fn direct_body_recv_vectored_validates_preconditions<B: Backend>() {
 /// `Expect: 100-continue` request must drop the body before checking
 /// `before_response`, so no `100 Continue` is sent and `connection: close` is
 /// emitted.
-fn no_content_with_attached_request_body_does_not_send_100_continue<B: Backend>() {
+pub fn no_content_with_attached_request_body_does_not_send_100_continue<B: Backend>() {
     let router = Router::new().route(
         "/reject",
         put(|req: axum::extract::Request| async move {
@@ -1580,85 +1536,69 @@ fn no_content_with_attached_request_body_does_not_send_100_continue<B: Backend>(
     );
 }
 
-macro_rules! on_backend {
-    ($module:ident, $backend:ty, $($test:ident),* $(,)?) => {
-        mod $module {
-            $(
-                #[test]
-                fn $test() {
-                    super::$test::<$backend>();
-                }
-            )*
-        }
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tests {
+    ($backend:ty, $($test:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $test() {
+                $crate::$test::<$backend>();
+            }
+        )*
     };
 }
 
-on_backend!(
-    multiring,
-    super::Multiring,
-    routing_extractors_keep_alive_and_head,
-    standard_body_extractors_and_chunked_streaming,
-    expect_100_continue_accept_and_reject,
-    direct_body_and_direct_response_with_middleware,
-    unread_body_discard_abandon_and_error_responses,
-    idle_timeout_closes_quiet_connection,
-    large_standard_body_direct_and_zc_paths,
-    direct_extractor_respects_replaced_request_body,
-    direct_extractor_respects_wrapped_request_body,
-    streaming_request_body_can_be_returned_as_response,
-    direct_response_respects_body_replacement,
-    direct_response_respects_body_wrapper,
-    streaming_prefix_and_expect_continue_precede_upload,
-    ignored_request_body_does_not_delay_final_response,
-    direct_extraction_follows_body_when_middleware_swaps_requests,
-    retained_idle_body_can_read_after_response,
-    cancelled_retained_read_returns_head_buffers_before_reuse,
-    cancelled_direct_receive_poisoned_connection_is_not_reused,
-    closing_response_reports_eof_before_waiting_for_retained_body,
-    terminal_request_error_closes_even_if_failed_body_is_retained,
-    response_survives_a_cancelled_request_body_read,
-    response_head_larger_than_the_head_buffer,
-    head_request_body_is_not_parsed_as_a_request,
-    no_content_response_drops_a_body,
-    unsendable_response_becomes_a_server_error,
-    nonblocking_listener_is_accepted_cleanly,
-    direct_body_recv_vectored_validates_preconditions,
-    no_content_with_attached_request_body_does_not_send_100_continue,
-    // These cancel a send after its first poll, which on io_uring is always
-    // pending. A readiness-based send of a few bytes finishes at once.
-    caught_direct_send_cancellation_closes_without_serving_pipeline,
-    cancelled_continue_wait_still_finishes_interim_before_final_response,
-);
+/// Defines a `#[test]` for every test that any transport should pass.
+#[macro_export]
+macro_rules! transport_tests {
+    ($backend:ty) => {
+        $crate::__tests!(
+            $backend,
+            routing_extractors_keep_alive_and_head,
+            standard_body_extractors_and_chunked_streaming,
+            expect_100_continue_accept_and_reject,
+            direct_body_and_direct_response_with_middleware,
+            unread_body_discard_abandon_and_error_responses,
+            idle_timeout_closes_quiet_connection,
+            large_standard_body_direct_and_zc_paths,
+            direct_extractor_respects_replaced_request_body,
+            direct_extractor_respects_wrapped_request_body,
+            streaming_request_body_can_be_returned_as_response,
+            direct_response_respects_body_replacement,
+            direct_response_respects_body_wrapper,
+            streaming_prefix_and_expect_continue_precede_upload,
+            ignored_request_body_does_not_delay_final_response,
+            direct_extraction_follows_body_when_middleware_swaps_requests,
+            direct_response_works_as_a_standard_body_without_a_runtime,
+            direct_response_fallback_is_bounded_and_cancelled_on_drop,
+            retained_idle_body_can_read_after_response,
+            cancelled_retained_read_returns_head_buffers_before_reuse,
+            cancelled_direct_receive_poisoned_connection_is_not_reused,
+            closing_response_reports_eof_before_waiting_for_retained_body,
+            terminal_request_error_closes_even_if_failed_body_is_retained,
+            response_survives_a_cancelled_request_body_read,
+            response_head_larger_than_the_head_buffer,
+            head_request_body_is_not_parsed_as_a_request,
+            no_content_response_drops_a_body,
+            unsendable_response_becomes_a_server_error,
+            nonblocking_listener_is_accepted_cleanly,
+            direct_body_recv_vectored_validates_preconditions,
+            no_content_with_attached_request_body_does_not_send_100_continue,
+        );
+    };
+}
 
-on_backend!(
-    tokio_net,
-    super::TokioNet,
-    routing_extractors_keep_alive_and_head,
-    standard_body_extractors_and_chunked_streaming,
-    expect_100_continue_accept_and_reject,
-    direct_body_and_direct_response_with_middleware,
-    unread_body_discard_abandon_and_error_responses,
-    idle_timeout_closes_quiet_connection,
-    large_standard_body_direct_and_zc_paths,
-    direct_extractor_respects_replaced_request_body,
-    direct_extractor_respects_wrapped_request_body,
-    streaming_request_body_can_be_returned_as_response,
-    direct_response_respects_body_replacement,
-    direct_response_respects_body_wrapper,
-    streaming_prefix_and_expect_continue_precede_upload,
-    ignored_request_body_does_not_delay_final_response,
-    direct_extraction_follows_body_when_middleware_swaps_requests,
-    retained_idle_body_can_read_after_response,
-    cancelled_retained_read_returns_head_buffers_before_reuse,
-    cancelled_direct_receive_poisoned_connection_is_not_reused,
-    closing_response_reports_eof_before_waiting_for_retained_body,
-    terminal_request_error_closes_even_if_failed_body_is_retained,
-    response_survives_a_cancelled_request_body_read,
-    response_head_larger_than_the_head_buffer,
-    head_request_body_is_not_parsed_as_a_request,
-    no_content_response_drops_a_body,
-    unsendable_response_becomes_a_server_error,
-    nonblocking_listener_is_accepted_cleanly,
-    direct_body_recv_vectored_validates_preconditions,
-    no_content_with_attached_request_body_does_not_send_100_continue,
-);
+/// Defines the tests that cancel a send after its first poll. They are for
+/// transports where a send is never done by then, as with `io_uring`: a
+/// readiness-based send of a few bytes finishes at once.
+#[macro_export]
+macro_rules! cancelled_send_tests {
+    ($backend:ty) => {
+        $crate::__tests!(
+            $backend,
+            caught_direct_send_cancellation_closes_without_serving_pipeline,
+            cancelled_continue_wait_still_finishes_interim_before_final_response,
+        );
+    };
+}

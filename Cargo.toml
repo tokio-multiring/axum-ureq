@@ -25,22 +25,8 @@ default = ["tokio-net"]
 # Stock Tokio sockets.
 tokio-net = ["dep:socket2", "tokio/net"]
 
-[dev-dependencies]
-axum = { version = "0.8", default-features = false, features = ["json", "query", "matched-path"] }
-futures-util = "0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-# The io_uring transport, to run the tests on it too. It depends on this crate,
-# which the patch below points back here.
-tokio-multiring = { git = "https://github.com/tokio-multiring/tokio-multiring", branch = "main", features = ["axum-ureq"] }
-tower = "0.5"
-
-[[test]]
-name = "axum"
-required-features = ["tokio-net"]
+[workspace]
+members = ["conformance"]
 
 [patch.crates-io]
 axum-core = { path = "vendor/axum-core" }
-tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor-wl" }
-
-[patch."https://github.com/tokio-multiring/axum-ureq"]
-axum-ureq = { path = "." }

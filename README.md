@@ -64,9 +64,15 @@ response trailers, no graceful shutdown, and no timeout on a slow request body
 
 ## Tests
 
-The suite runs on both transports. The `io_uring` one needs Linux, and
-tokio-multiring's Tokio fork, which this repository's manifest patches in.
-
 ```sh
-cargo test
+cargo test --workspace
 ```
+
+The tests are in `conformance/`, a crate that is generic over the transport,
+and run here on `TokioTransport`. A transport kept elsewhere runs the same
+tests by implementing the crate's `Backend` for itself, as tokio-multiring
+does.
+
+## License
+
+MIT
